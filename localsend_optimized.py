@@ -181,22 +181,15 @@ class LocalSendApp:
         self.log_text.grid(row=0, column=0, sticky="nsew")
     
     def create_link_share_tab(self, notebook):
-        """链接分享标签页 - LocalSend风格"""
+        """链接分享标签页（改进版：在已知设备中搜索，支持单文件下载）"""
         tab = ttk.Frame(notebook, padding="10")
         notebook.add(tab, text="🔗 链接分享")
         tab.columnconfigure(0, weight=1)
-        
-        # 说明 - LocalSend风格的分享码
-        info_frame = ttk.LabelFrame(tab, text="LocalSend风格分享", padding="10")
-        info_frame.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        
-        ttk.Label(info_frame, text="生成分享码，对方输入分享码即可接收文件\n"
-                  "支持文字分享和文件分享，对方无需安装程序", 
-                  foreground="blue", justify="left").pack(anchor="w")
+        tab.rowconfigure(1, weight=1)
         
         # 左侧 - 发送方
         send_frame = ttk.LabelFrame(tab, text="发送", padding="10")
-        send_frame.grid(row=1, column=0, sticky="ew", pady=10)
+        send_frame.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         send_frame.columnconfigure(0, weight=1)
         
         btn_row = ttk.Frame(send_frame)
@@ -207,37 +200,142 @@ class LocalSendApp:
         ttk.Button(btn_row, text="📝 分享文本", 
                   command=self.share_text_code).pack(side="left", padx=5)
         
-        # 分享码显示
+        # 分享码显示区域
         self.share_code_frame = ttk.Frame(send_frame)
         self.share_code_frame.grid(row=1, column=0, sticky="ew", pady=10)
         self.share_code_frame.grid_remove()
+        self.share_code_frame.columnconfigure(0, weight=1)
         
-        ttk.Label(self.share_code_frame, text="您的分享码:", 
+        # 分享码
+        code_row = ttk.Frame(self.share_code_frame)
+        code_row.grid(row=0, column=0, sticky="ew")
+        ttk.Label(code_row, text="您的分享码:", 
                  font=('Microsoft YaHei', 12, 'bold')).pack(side="left", padx=5)
         self.share_code_var = tk.StringVar()
-        code_label = ttk.Label(self.share_code_frame, textvariable=self.share_code_var,
+        code_label = ttk.Label(code_row, textvariable=self.share_code_var,
                               font=('Consolas', 20, 'bold'), foreground="green")
         code_label.pack(side="left", padx=10)
-        ttk.Button(self.share_code_frame, text="复制", 
+        ttk.Button(code_row, text="复制", 
                   command=self.copy_share_code).pack(side="left", padx=5)
+        ttk.Button(code_row, text="❌ 取消分享", 
+                  command=self.cancel_share).pack(side="left", padx=5)
+        
+        # 分享文件列表（简略显示）
+        self.share_files_list_frame = ttk.LabelFrame(self.share_code_frame, text="分享的文件", padding="5")
+        self.share_files_list_frame.grid(row=1, column=0, sticky="ew", pady=10)
+        self.share_files_list_frame.grid_remove()
+        self.share_files_list_frame.columnconfigure(0, weight=1)
+        
+        self.share_files_list_text = tk.Text(self.share_files_list_frame, wrap=tk.WORD, height=4,
+                                              font=('Microsoft YaHei', 9))
+        self.share_files_list_text.pack(fill="both", expand=True, padx=5, pady=2)
+        self.share_files_list_text.config(state='disabled')
+        
+        self.share_files_count_label = ttk.Label(self.share_files_list_frame, text="", foreground="gray")
+        self.share_files_count_label.pack(anchor="w", padx=5, pady=(2, 5))
         
         ttk.Label(send_frame, text="将此6位分享码告诉对方，对方输入即可下载",
                  foreground="gray").grid(row=2, column=0, sticky="w")
         
         # 右侧 - 接收方
         recv_frame = ttk.LabelFrame(tab, text="接收", padding="10")
-        recv_frame.grid(row=2, column=0, sticky="ew", pady=10)
-        recv_frame.columnconfigure(1, weight=1)
+        recv_frame.grid(row=1, column=0, sticky="nsew", pady=10)
+        recv_frame.columnconfigure(0, weight=1)
+        recv_frame.rowconfigure(4, weight=1)
         
-        ttk.Label(recv_frame, text="输入分享码:").grid(row=0, column=0, sticky="w", pady=5)
+        # 输入区域
+        input_row = ttk.Frame(recv_frame)
+        input_row.grid(row=0, column=0, sticky="ew", pady=5)
+        input_row.columnconfigure(1, weight=1)
+        
+        ttk.Label(input_row, text="输入分享码:").grid(row=0, column=0, padx=5)
         self.recv_code_var = tk.StringVar()
-        ttk.Entry(recv_frame, textvariable=self.recv_code_var, 
+        ttk.Entry(input_row, textvariable=self.recv_code_var,
                  font=('Consolas', 16), width=10).grid(row=0, column=1, sticky="w", padx=5)
-        ttk.Button(recv_frame, text="获取文件/文本", 
+        ttk.Button(input_row, text="获取文件/文本",
                   command=self.receive_by_code).grid(row=0, column=2, padx=5)
         
-        ttk.Label(recv_frame, text="输入对方给的6位分享码，点击获取",
-                 foreground="gray").grid(row=1, column=0, columnspan=3, sticky="w", pady=5)
+        ttk.Label(recv_frame, text="输入对方给的6位分享码，在已发现设备中搜索",
+                 foreground="gray").grid(row=1, column=0, sticky="w", pady=(0, 5))
+        
+        # 搜索进度条区域
+        self.recv_progress_frame = ttk.Frame(recv_frame)
+        self.recv_progress_frame.grid(row=2, column=0, sticky="ew", pady=5)
+        self.recv_progress_frame.grid_remove()
+        self.recv_progress_frame.columnconfigure(0, weight=1)
+        
+        self.recv_progress_var = tk.DoubleVar(value=0)
+        self.recv_progress_bar = ttk.Progressbar(self.recv_progress_frame, variable=self.recv_progress_var, maximum=100)
+        self.recv_progress_bar.grid(row=0, column=0, sticky="ew", padx=5)
+        
+        self.recv_progress_label = ttk.Label(self.recv_progress_frame, text="0%", width=5)
+        self.recv_progress_label.grid(row=0, column=1, padx=5)
+        
+        self.recv_progress_status = ttk.Label(self.recv_progress_frame, text="准备就绪", foreground="gray")
+        self.recv_progress_status.grid(row=1, column=0, columnspan=2, sticky="w", padx=5)
+        
+        # 搜索结果区域
+        self.recv_result_frame = ttk.LabelFrame(recv_frame, text="搜索结果", padding="10")
+        self.recv_result_frame.grid(row=3, column=0, sticky="nsew", pady=5)
+        self.recv_result_frame.grid_remove()
+        self.recv_result_frame.columnconfigure(0, weight=1)
+        self.recv_result_frame.rowconfigure(2, weight=1)
+        
+        # 发送者信息
+        self.recv_sender_label = ttk.Label(self.recv_result_frame, text="", font=('Microsoft YaHei', 10, 'bold'))
+        self.recv_sender_label.grid(row=0, column=0, sticky="w", pady=(0, 5))
+        
+        # 文件信息
+        self.recv_files_info_label = ttk.Label(self.recv_result_frame, text="", foreground="gray")
+        self.recv_files_info_label.grid(row=1, column=0, sticky="w", pady=(0, 5))
+        
+        # 文件列表（增加高度，支持选择）
+        self.recv_files_tree = ttk.Treeview(self.recv_result_frame, columns=('name', 'size', 'status'),
+                                            show='headings', height=8, selectmode='browse')
+        self.recv_files_tree.heading('name', text='文件名')
+        self.recv_files_tree.heading('size', text='大小')
+        self.recv_files_tree.heading('status', text='状态')
+        self.recv_files_tree.column('name', width=350)
+        self.recv_files_tree.column('size', width=80, anchor='e')
+        self.recv_files_tree.column('status', width=60, anchor='center')
+        self.recv_files_tree.grid(row=2, column=0, sticky="nsew")
+        
+        scrollbar = ttk.Scrollbar(self.recv_result_frame, orient="vertical", command=self.recv_files_tree.yview)
+        scrollbar.grid(row=2, column=1, sticky="ns")
+        self.recv_files_tree.config(yscrollcommand=scrollbar.set)
+        
+        # 下载进度条
+        self.download_progress_frame = ttk.Frame(self.recv_result_frame)
+        self.download_progress_frame.grid(row=3, column=0, sticky="ew", pady=10)
+        self.download_progress_frame.grid_remove()
+        self.download_progress_frame.columnconfigure(0, weight=1)
+        
+        self.download_progress_var = tk.DoubleVar(value=0)
+        self.download_progress_bar = ttk.Progressbar(self.download_progress_frame,
+                                                      variable=self.download_progress_var, maximum=100)
+        self.download_progress_bar.grid(row=0, column=0, sticky="ew", padx=5)
+        
+        self.download_progress_label = ttk.Label(self.download_progress_frame, text="0%", width=5)
+        self.download_progress_label.grid(row=0, column=1, padx=5)
+        
+        self.download_status_label = ttk.Label(self.download_progress_frame, text="等待下载...", foreground="gray")
+        self.download_status_label.grid(row=1, column=0, columnspan=2, sticky="w", padx=5)
+        
+        # 下载按钮区域
+        btn_frame = ttk.Frame(self.recv_result_frame)
+        btn_frame.grid(row=4, column=0, pady=(10, 0))
+        
+        ttk.Button(btn_frame, text="⬇️ 下载选中",
+                  command=self.download_selected_file).pack(side="left", padx=5)
+        ttk.Button(btn_frame, text="📥 下载全部",
+                  command=self.download_shared_files_embedded).pack(side="left", padx=5)
+        ttk.Button(btn_frame, text="❌ 取消",
+                  command=self.clear_recv_result).pack(side="left", padx=5)
+        
+        # 存储当前搜索结果
+        self.current_share_files = []
+        self.current_share_sender = ""
+        self.current_share_sender_ip = ""
     
     def log(self, msg):
         """添加日志"""
@@ -534,6 +632,8 @@ class LocalSendApp:
             elif msg_type == 'ping':
                 conn.sendall(b'pong')
                 conn.close()
+            elif msg_type == 'download':
+                self.handle_download_request(conn, addr, msg)
             else:
                 conn.close()
         except Exception as e:
@@ -632,6 +732,38 @@ class LocalSendApp:
         
         self.root.after(0, show)
     
+    def handle_download_request(self, conn, addr, msg):
+        """处理下载请求"""
+        try:
+            filename = msg.get('filename', '')
+            filepath = msg.get('path', '')
+            
+            # 验证文件是否存在
+            if not filepath or not os.path.exists(filepath):
+                conn.sendall(b'NOT_FOUND')
+                conn.close()
+                return
+            
+            # 发送文件
+            filesize = os.path.getsize(filepath)
+            sent = 0
+            with open(filepath, 'rb') as f:
+                while sent < filesize:
+                    chunk = f.read(8192)
+                    if not chunk:
+                        break
+                    conn.sendall(chunk)
+                    sent += len(chunk)
+            
+            conn.close()
+            self.log(f"📤 发送文件 {filename} 给 {addr[0]}")
+        except Exception as e:
+            self.log(f"! 发送文件失败: {e}")
+            try:
+                conn.close()
+            except:
+                pass
+    
     # ==================== 链接分享服务 ====================
     
     def link_share_listener(self):
@@ -689,7 +821,7 @@ class LocalSendApp:
                 pass
     
     def generate_share_code(self):
-        """生成分享码"""
+        """生成分享码 - 改进版：显示简略文件列表"""
         files = filedialog.askopenfilenames(title="选择要分享的文件")
         if not files:
             return
@@ -700,19 +832,43 @@ class LocalSendApp:
         
         # 准备文件信息
         self.share_files_data = []
+        total_size = 0
         for filepath in files:
+            file_size = os.path.getsize(filepath)
             self.share_files_data.append({
                 'name': os.path.basename(filepath),
-                'size': os.path.getsize(filepath),
+                'size': file_size,
                 'path': filepath
             })
+            total_size += file_size
         
         # 显示分享码
         self.share_code_var.set(self.share_code)
         self.share_code_frame.grid()
         
+        # 显示简略文件列表
+        self.share_files_list_frame.grid()
+        self.share_files_list_text.config(state='normal')
+        self.share_files_list_text.delete('1.0', tk.END)
+        
+        # 显示前5个文件
+        display_files = self.share_files_data[:5]
+        for i, file_info in enumerate(display_files):
+            size_str = self._format_size(file_info['size'])
+            self.share_files_list_text.insert(tk.END, f"  • {file_info['name']} ({size_str})\n")
+        
+        if len(self.share_files_data) > 5:
+            self.share_files_list_text.insert(tk.END, f"  ... 还有 {len(self.share_files_data) - 5} 个文件\n")
+        
+        self.share_files_list_text.config(state='disabled')
+        
+        # 更新文件统计
+        self.share_files_count_label.config(
+            text=f"共 {len(self.share_files_data)} 个文件，总计 {self._format_size(total_size)}"
+        )
+        
         self.log(f"分享码: {self.share_code} ({len(files)}个文件)")
-        messagebox.showinfo("分享码已生成", 
+        messagebox.showinfo("分享码已生成",
             f"您的分享码: {self.share_code}\n\n"
             f"请将这个6位数字告诉对方，对方输入即可下载")
     
@@ -759,20 +915,74 @@ class LocalSendApp:
         self.root.clipboard_append(self.share_code_var.get())
         messagebox.showinfo("提示", "分享码已复制")
     
+    def cancel_share(self):
+        """取消分享"""
+        if not self.share_code:
+            messagebox.showinfo("提示", "当前没有正在进行的分享")
+            return
+        
+        if messagebox.askyesno("确认", f"确定要取消分享码 {self.share_code} 吗？\n取消后其他人将无法通过此分享码获取文件。"):
+            # 清空分享数据
+            self.share_code = None
+            self.share_files_data = []
+            
+            # 隐藏分享码显示区域
+            self.share_code_frame.grid_remove()
+            self.share_files_list_frame.grid_remove()
+            
+            # 重置分享码变量
+            self.share_code_var.set("")
+            
+            self.log("分享已取消")
+            messagebox.showinfo("提示", "分享已取消")
+    
     def receive_by_code(self):
-        """通过分享码接收"""
+        """通过分享码接收 - 改进版：在界面内显示进度和结果"""
         code = self.recv_code_var.get().strip()
         if len(code) != 6 or not code.isdigit():
             messagebox.showwarning("提示", "请输入6位数字分享码")
             return
         
-        # 扫描局域网查找分享
-        self.log(f"正在查找分享码: {code}...")
+        # 重置并显示搜索进度区域
+        self.clear_recv_result()
+        self.recv_progress_frame.grid()
+        self.recv_progress_var.set(0)
+        self.recv_progress_label.config(text="0%")
+        self.recv_progress_status.config(text="正在扫描网络...")
+        
+        # 在后台线程中执行扫描
+        threading.Thread(target=self._receive_by_code_worker, args=(code,), daemon=True).start()
+    
+    def _receive_by_code_worker(self, code):
+        """通过分享码接收的后台工作线程 - 在已发现设备中搜索"""
+        self.log(f"正在在已发现设备中查找分享码: {code}...")
         
         found = False
-        for ip in self.get_network_ips():
-            if ip == self.my_ip:
-                continue
+        share_info = None
+        sender_ip = None
+        
+        # 获取已发现的设备IP列表
+        device_ips = list(self.devices.keys())
+        total_devices = len(device_ips)
+        
+        # 如果没有发现设备，也尝试本机IP（用于测试）
+        if total_devices == 0:
+            self.root.after(0, lambda: self.recv_progress_status.config(
+                text="未发现设备，请先扫描网络或等待设备上线", foreground="orange"))
+            time.sleep(1)
+        
+        checked_count = 0
+        
+        # 在已发现的设备中搜索
+        for ip in device_ips:
+            if not self.running:
+                return
+            
+            checked_count += 1
+            # 更新进度条
+            progress = (checked_count / total_devices) * 100 if total_devices > 0 else 0
+            device_name = self.devices.get(ip, {}).get('alias', ip)
+            self.root.after(0, lambda p=progress, n=device_name: self._update_recv_progress(p, n))
             
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -792,31 +1002,17 @@ class LocalSendApp:
                     
                     if response.get('status') == 'ok':
                         found = True
-                        files = response.get('files', [])
-                        sender = response.get('sender', '未知')
-                        
+                        share_info = response
+                        sender_ip = ip
                         sock.close()
-                        
-                        # 处理接收
-                        if files and files[0].get('type') == 'text':
-                            # 文本消息
-                            self.show_received_text(sender, files[0].get('content', ''))
-                        else:
-                            # 文件
-                            self.download_shared_files(sender, files, ip)
                         break
                 
                 sock.close()
             except:
                 pass
         
-        if not found:
-            messagebox.showerror("未找到", 
-                f"未找到分享码: {code}\n\n"
-                f"请确保:\n"
-                f"1. 分享码输入正确\n"
-                f"2. 对方程序正在运行\n"
-                f"3. 双方在同一网络")
+        # 在主线程中更新UI显示结果
+        self.root.after(0, lambda: self._show_recv_result(found, share_info, sender_ip, code))
     
     def get_network_ips(self):
         """获取网段内所有IP"""
@@ -825,6 +1021,190 @@ class LocalSendApp:
         for i in range(1, 255):
             ips.append(f"{ip_parts[0]}.{ip_parts[1]}.{ip_parts[2]}.{i}")
         return ips
+
+    def _show_share_files_summary(self):
+        """显示分享文件的简化列表"""
+        if not self.share_files_data:
+            return
+        
+        # 显示文件列表框架
+        self.share_files_list_frame.grid()
+        
+        # 构建文件列表文本
+        total_size = sum(f.get('size', 0) for f in self.share_files_data)
+        file_count = len(self.share_files_data)
+        
+        text = f"共 {file_count} 个文件，总大小: {self._format_size(total_size)}\n"
+        for i, file_info in enumerate(self.share_files_data[:5], 1):  # 最多显示5个
+            name = file_info.get('name', '未知')
+            size = self._format_size(file_info.get('size', 0))
+            text += f"  {i}. {name} ({size})\n"
+        
+        if file_count > 5:
+            text += f"  ... 还有 {file_count - 5} 个文件"
+        
+        self.share_files_list_label.config(text=text)
+    
+    def _update_progress(self, progress, current_ip=None):
+        """更新进度条（旧版兼容）"""
+        if hasattr(self, 'recv_progress_var') and self.recv_progress_var:
+            self.recv_progress_var.set(progress)
+            if hasattr(self, 'recv_progress_label') and self.recv_progress_label:
+                self.recv_progress_label.config(text=f"{int(progress)}%")
+            if hasattr(self, 'recv_progress_status') and self.recv_progress_status and current_ip:
+                self.recv_progress_status.config(text=f"正在扫描: {current_ip}")
+    
+    def _close_progress(self):
+        """关闭进度条（旧版兼容）"""
+        if hasattr(self, 'recv_progress_frame') and self.recv_progress_frame:
+            try:
+                self.recv_progress_frame.grid_remove()
+            except:
+                pass
+    
+    def _update_recv_progress(self, progress, device_name=None):
+        """更新接收进度条（界面内显示）"""
+        self.recv_progress_var.set(progress)
+        self.recv_progress_label.config(text=f"{int(progress)}%")
+        if device_name:
+            self.recv_progress_status.config(text=f"正在搜索: {device_name}")
+    
+    def _show_recv_result(self, found, share_info, sender_ip, code):
+        """在界面内显示搜索结果"""
+        # 隐藏搜索进度条
+        self.recv_progress_frame.grid_remove()
+        
+        if not found or not share_info:
+            messagebox.showerror("未找到",
+                f"未找到分享码: {code}\n\n"
+                f"请确保:\n"
+                f"1. 分享码输入正确\n"
+                f"2. 对方程序正在运行\n"
+                f"3. 双方在同一网络\n"
+                f"4. 设备已在快速传输页面被发现")
+            return
+        
+        files = share_info.get('files', [])
+        sender = share_info.get('sender', '未知')
+        
+        # 检查是否为文本分享
+        if files and files[0].get('type') == 'text':
+            self.show_received_text(sender, files[0].get('content', ''))
+            return
+        
+        # 保存当前分享信息
+        self.current_share_files = files
+        self.current_share_sender = sender
+        self.current_share_sender_ip = sender_ip
+        
+        # 显示结果区域
+        self.recv_result_frame.grid()
+        sender_name = self.devices.get(sender_ip, {}).get('alias', sender)
+        self.recv_sender_label.config(text=f"来自: {sender_name} ({sender_ip})")
+        
+        # 清空并填充文件列表
+        for item in self.recv_files_tree.get_children():
+            self.recv_files_tree.delete(item)
+        
+        total_size = 0
+        for idx, file_info in enumerate(files):
+            filename = file_info.get('name', '未知')
+            filesize = file_info.get('size', 0)
+            total_size += filesize
+            size_str = self._format_size(filesize)
+            self.recv_files_tree.insert('', 'end', iid=str(idx), values=(filename, size_str, '等待'))
+        
+        # 更新文件信息
+        self.recv_files_info_label.config(text=f"共 {len(files)} 个文件，总计 {self._format_size(total_size)}")
+        
+        # 重置下载进度
+        self.download_progress_frame.grid_remove()
+        self.download_progress_var.set(0)
+        self.download_progress_label.config(text="0%")
+        self.download_status_label.config(text="等待下载...")
+        
+        self.log(f"✓ 找到分享: {sender_name} ({len(files)}个文件)")
+    
+    def clear_recv_result(self):
+        """清空接收结果区域"""
+        self.recv_result_frame.grid_remove()
+        self.current_share_files = []
+        self.current_share_sender = ""
+        self.current_share_sender_ip = ""
+        for item in self.recv_files_tree.get_children():
+            self.recv_files_tree.delete(item)
+        self.download_progress_frame.grid_remove()
+    
+    def show_share_files_dialog(self, sender, files, sender_ip):
+        """显示分享的文件列表对话框"""
+        if not files:
+            messagebox.showinfo("提示", "分享内容为空")
+            return
+        
+        # 检查是否为文本分享
+        if files[0].get('type') == 'text':
+            self.show_received_text(sender, files[0].get('content', ''))
+            return
+        
+        # 创建文件列表对话框
+        dialog = tk.Toplevel(self.root)
+        dialog.title(f"来自 {sender} 的分享")
+        dialog.geometry("500x400")
+        dialog.transient(self.root)
+        
+        ttk.Label(dialog, text=f"来自: {sender}", font=('Microsoft YaHei', 12, 'bold')).pack(pady=10)
+        ttk.Label(dialog, text=f"共 {len(files)} 个文件", foreground="gray").pack(pady=5)
+        
+        # 文件列表
+        file_frame = ttk.Frame(dialog)
+        file_frame.pack(fill="both", expand=True, padx=20, pady=10)
+        file_frame.columnconfigure(0, weight=1)
+        file_frame.rowconfigure(0, weight=1)
+        
+        # 创建Treeview
+        tree = ttk.Treeview(file_frame, columns=('name', 'size'), show='headings', height=10)
+        tree.heading('name', text='文件名')
+        tree.heading('size', text='大小')
+        tree.column('name', width=350)
+        tree.column('size', width=100)
+        tree.grid(row=0, column=0, sticky="nsew")
+        
+        scrollbar = ttk.Scrollbar(file_frame, orient="vertical", command=tree.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        tree.config(yscrollcommand=scrollbar.set)
+        
+        # 添加文件到列表
+        total_size = 0
+        for file_info in files:
+            filename = file_info.get('name', '未知')
+            filesize = file_info.get('size', 0)
+            total_size += filesize
+            size_str = self._format_size(filesize)
+            tree.insert('', 'end', values=(filename, size_str))
+        
+        ttk.Label(dialog, text=f"总大小: {self._format_size(total_size)}", font=('Microsoft YaHei', 9)).pack(pady=5)
+        
+        # 按钮区域
+        btn_frame = ttk.Frame(dialog)
+        btn_frame.pack(pady=15)
+        
+        def download_all():
+            dialog.destroy()
+            self.download_shared_files(sender, files, sender_ip)
+        
+        ttk.Button(btn_frame, text="📥 下载全部", command=download_all).pack(side="left", padx=10)
+        ttk.Button(btn_frame, text="❌ 取消", command=dialog.destroy).pack(side="left", padx=10)
+    
+    def _format_size(self, size_bytes):
+        """格式化文件大小"""
+        if size_bytes < 1024:
+            return f"{size_bytes} B"
+        elif size_bytes < 1024 * 1024:
+            return f"{size_bytes / 1024:.1f} KB"
+        elif size_bytes < 1024 * 1024 * 1024:
+            return f"{size_bytes / (1024 * 1024):.1f} MB"
+        else:
+            return f"{size_bytes / (1024 * 1024 * 1024):.1f} GB"
     
     def show_received_text(self, sender, text):
         """显示接收的文本"""
@@ -848,7 +1228,7 @@ class LocalSendApp:
         self.log(f"✓ 接收文本来自 {sender}")
     
     def download_shared_files(self, sender, files, sender_ip):
-        """下载分享的文件"""
+        """下载分享的文件（旧版弹窗用）"""
         # 选择保存目录
         save_dir = filedialog.askdirectory(title="选择保存位置", initialdir=self.receive_dir)
         if not save_dir:
@@ -897,8 +1277,198 @@ class LocalSendApp:
                 except Exception as e:
                     self.log(f"! 下载失败: {e}")
             
-            self.root.after(0, lambda: messagebox.showinfo("完成", 
+            self.root.after(0, lambda: messagebox.showinfo("完成",
                 f"已下载 {downloaded}/{len(files)} 个文件\n保存到: {save_dir}"))
+        
+        threading.Thread(target=download, daemon=True).start()
+    
+    def download_shared_files_embedded(self):
+        """下载分享的文件 - 改进版：在界面内显示进度"""
+        if not self.current_share_files or not self.current_share_sender_ip:
+            messagebox.showwarning("提示", "没有可下载的文件")
+            return
+        
+        # 选择保存目录
+        save_dir = filedialog.askdirectory(title="选择保存位置", initialdir=self.receive_dir)
+        if not save_dir:
+            return
+        
+        # 显示下载进度区域
+        self.download_progress_frame.grid()
+        self.download_progress_var.set(0)
+        self.download_progress_label.config(text="0%")
+        self.download_status_label.config(text="准备下载...")
+        
+        files = self.current_share_files
+        sender_ip = self.current_share_sender_ip
+        total_files = len(files)
+        total_size = sum(f.get('size', 0) for f in files)
+        
+        def download():
+            downloaded_count = 0
+            downloaded_size = 0
+            
+            for file_info in files:
+                try:
+                    filename = file_info.get('name', 'unnamed')
+                    filesize = file_info.get('size', 0)
+                    filepath = file_info.get('path', '')
+                    
+                    # 更新状态
+                    self.root.after(0, lambda f=filename: self.download_status_label.config(
+                        text=f"正在下载: {f}..."
+                    ))
+                    
+                    # 连接发送方下载
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.settimeout(10)
+                    sock.connect((sender_ip, TRANSFER_PORT))
+                    
+                    # 发送下载请求
+                    msg = {'type': 'download', 'filename': filename, 'path': filepath}
+                    data = json.dumps(msg).encode()
+                    sock.sendall(len(data).to_bytes(4, 'big'))
+                    sock.sendall(data)
+                    
+                    # 接收文件
+                    save_path = os.path.join(save_dir, filename)
+                    base, ext = os.path.splitext(filename)
+                    counter = 1
+                    while os.path.exists(save_path):
+                        save_path = os.path.join(save_dir, f"{base}_{counter}{ext}")
+                        counter += 1
+                    
+                    received = 0
+                    with open(save_path, 'wb') as f:
+                        while received < filesize:
+                            chunk = sock.recv(min(8192, filesize - received))
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            received += len(chunk)
+                            
+                            # 更新进度
+                            current_total = downloaded_size + received
+                            progress = (current_total / total_size) * 100 if total_size > 0 else 0
+                            self.root.after(0, lambda p=progress: self._update_download_progress(p))
+                    
+                    sock.close()
+                    downloaded_count += 1
+                    downloaded_size += filesize
+                    self.log(f"✓ {filename}")
+                    
+                except Exception as e:
+                    self.log(f"! 下载失败: {e}")
+            
+            # 下载完成
+            self.root.after(0, lambda: self._download_complete(downloaded_count, total_files, save_dir))
+        
+        threading.Thread(target=download, daemon=True).start()
+    
+    def _update_download_progress(self, progress):
+        """更新下载进度"""
+        self.download_progress_var.set(progress)
+        self.download_progress_label.config(text=f"{int(progress)}%")
+    
+    def _download_complete(self, downloaded, total, save_dir):
+        """下载完成处理"""
+        self.download_progress_var.set(100)
+        self.download_progress_label.config(text="100%")
+        self.download_status_label.config(text=f"下载完成 ({downloaded}/{total})")
+        messagebox.showinfo("完成",
+            f"已下载 {downloaded}/{total} 个文件\n保存到: {save_dir}")
+    
+    def download_selected_file(self):
+        """下载选中的单个文件"""
+        selection = self.recv_files_tree.selection()
+        if not selection:
+            messagebox.showwarning("提示", "请先选择要下载的文件")
+            return
+        
+        idx = int(selection[0])
+        if idx < 0 or idx >= len(self.current_share_files):
+            messagebox.showwarning("提示", "选择的文件无效")
+            return
+        
+        file_info = self.current_share_files[idx]
+        
+        # 选择保存目录
+        save_dir = filedialog.askdirectory(title="选择保存位置", initialdir=self.receive_dir)
+        if not save_dir:
+            return
+        
+        # 显示下载进度区域
+        self.download_progress_frame.grid()
+        self.download_progress_var.set(0)
+        self.download_progress_label.config(text="0%")
+        self.download_status_label.config(text="准备下载...")
+        
+        sender_ip = self.current_share_sender_ip
+        
+        def download():
+            try:
+                filename = file_info.get('name', 'unnamed')
+                filesize = file_info.get('size', 0)
+                filepath = file_info.get('path', '')
+                
+                # 更新状态
+                self.root.after(0, lambda: [
+                    self.download_status_label.config(text=f"正在下载: {filename}..."),
+                    self.recv_files_tree.set(str(idx), 'status', '下载中')
+                ])
+                
+                # 连接发送方下载
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(10)
+                sock.connect((sender_ip, TRANSFER_PORT))
+                
+                # 发送下载请求
+                msg = {'type': 'download', 'filename': filename, 'path': filepath}
+                data = json.dumps(msg).encode()
+                sock.sendall(len(data).to_bytes(4, 'big'))
+                sock.sendall(data)
+                
+                # 接收文件
+                save_path = os.path.join(save_dir, filename)
+                base, ext = os.path.splitext(filename)
+                counter = 1
+                while os.path.exists(save_path):
+                    save_path = os.path.join(save_dir, f"{base}_{counter}{ext}")
+                    counter += 1
+                
+                received = 0
+                with open(save_path, 'wb') as f:
+                    while received < filesize:
+                        chunk = sock.recv(min(8192, filesize - received))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        received += len(chunk)
+                        
+                        # 更新进度
+                        progress = (received / filesize) * 100 if filesize > 0 else 0
+                        self.root.after(0, lambda p=progress: self._update_download_progress(p))
+                
+                sock.close()
+                
+                # 更新文件列表状态
+                self.root.after(0, lambda: [
+                    self.recv_files_tree.set(str(idx), 'status', '✓完成'),
+                    self.download_status_label.config(text=f"下载完成: {filename}")
+                ])
+                
+                self.log(f"✓ {filename}")
+                
+                self.root.after(0, lambda: messagebox.showinfo("完成", 
+                    f"文件已下载\n保存到: {save_path}"))
+                
+            except Exception as e:
+                self.log(f"! 下载失败: {e}")
+                self.root.after(0, lambda: [
+                    self.recv_files_tree.set(str(idx), 'status', '✗失败'),
+                    self.download_status_label.config(text=f"下载失败: {e}")
+                ])
+                messagebox.showerror("错误", f"下载失败:\n{e}")
         
         threading.Thread(target=download, daemon=True).start()
     

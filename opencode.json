@@ -1,0 +1,55 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "theme": "opencode",
+  "model": "moonshot/moonshot-v1-8k",
+  "small_model": "moonshot/moonshot-v1-8k",
+  "autoupdate": true,
+  "provider": {
+    "anthropic": {
+      "options": {
+        "timeout": 300000,
+        "setCacheKey": true
+      }
+    },
+    "openai": {
+      "options": {
+        "timeout": 300000
+      }
+    },
+    "google": {
+      "options": {
+        "timeout": 300000
+      }
+    },
+    "moonshot": {
+      "apiKey": "sk-kimi-0eKER9ztvl9VJ4hYnzQp5skPbfeVmdU5aCene0K8Amfedst4dhxQEEnCMCoovY9K",
+      "options": {
+        "timeout": 300000
+      }
+    }
+  },
+  "tools": {
+    "write": true,
+    "bash": true,
+    "read": true,
+    "edit": true,
+    "glob": true,
+    "grep": true
+  },
+  "permission": {
+    "bash": "ask",
+    "edit": "ask"
+  },
+  "compaction": {
+    "auto": true,
+    "prune": true
+  },
+  "watcher": {
+    "ignore": ["node_modules/**", "dist/**", ".git/**", "build/**"]
+  },
+  "tui": {
+    "scroll_speed": 3,
+    "diff_style": "auto"
+  },
+  "share": "manual"
+}
