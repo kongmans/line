@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LAN Device Manager - GUI Version
 局域网设备管理工具 - 图形界面版
+支持 LocalSend 风格的文件传输
 """
 
 import os
@@ -13,6 +13,7 @@ import json
 import re
 import subprocess
 import platform
+import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, quote
@@ -21,84 +22,216 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, scrolledtext
 import webbrowser
 
-# Optional imports
+# 可选导入
 try:
     from scapy.all import ARP, Ether, srp
     SCAPY_AVAILABLE = True
 except ImportError:
     SCAPY_AVAILABLE = False
 
+# 常量
+DISCOVERY_PORT = 50000  # 设备发现端口
+FILE_TRANSFER_PORT = 50001  # 文件传输端口
+BROADCAST_INTERVAL = 5  # 广播间隔（秒）
+
 class LanToolGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("局域网设备管理工具 v1.0")
-        self.root.geometry("900x700")
-        self.root.minsize(800, 600)
+        self.root.title("局域网设备管理工具 v2.0")
+        self.root.geometry("1000x750")
+        self.root.minsize(900, 650)
         
-        # Variables
+        # 变量
         self.server_running = False
         self.http_server = None
-        self.file_receiver_running = False
-        self.file_receiver_socket = None
+        self.discovery_running = False
+        self.transfer_running = False
+        self.discovered_devices = {}  # {ip: {name, last_seen}}
         self.scanned_devices = []
+        self.receive_dir = os.path.join(os.path.expanduser("~"), "Downloads", "LAN_接收文件")
         
-        # Create UI
+        # 创建接收目录
+        if not os.path.exists(self.receive_dir):
+            os.makedirs(self.receive_dir)
+        
+        self.discovery_socket = None
+        self.transfer_socket = None
+        
+        # 先获取本地信息（界面创建需要用到）
+        self.local_ip = self.get_local_ip()
+        self.hostname = socket.gethostname()
+        
+        # 创建界面
         self.create_menu()
         self.create_main_frame()
         self.create_status_bar()
         
-        # Get local info
-        self.local_ip = self.get_local_ip()
-        self.update_status(f"Ready - Local IP: {self.local_ip}")
+        self.update_status("就绪 - 本机IP: " + self.local_ip)
+        
+        # 自动启动服务
+        self.start_discovery_service()
+        self.start_transfer_service()
+        
+        # 关闭协议
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
     
     def create_menu(self):
         menubar = tk.Menu(self.root)
         self.root.config(menu=menubar)
         
-        # File menu
         file_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="文件", menu=file_menu)
-        file_menu.add_command(label="退出", command=self.root.quit)
+        file_menu.add_command(label="退出", command=self.on_closing)
         
-        # Help menu
         help_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="帮助", menu=help_menu)
         help_menu.add_command(label="关于", command=self.show_about)
     
     def create_main_frame(self):
-        # Main container
         main_frame = ttk.Frame(self.root, padding="10")
         main_frame.grid(row=0, column=0, sticky="nsew")
         
-        # Configure grid weights
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
         main_frame.columnconfigure(0, weight=1)
         main_frame.rowconfigure(1, weight=1)
         
-        # Title
+        # 标题栏
+        title_frame = ttk.Frame(main_frame)
+        title_frame.grid(row=0, column=0, pady=5, sticky="ew")
+        
         title_label = ttk.Label(
-            main_frame, 
+            title_frame, 
             text="局域网设备管理工具",
             font=("Microsoft YaHei", 16, "bold")
         )
-        title_label.grid(row=0, column=0, pady=10)
+        title_label.pack(side="left")
         
-        # Create Notebook (tabs)
+        self.my_ip_label = ttk.Label(
+            title_frame,
+            text="本机IP: " + self.local_ip,
+            foreground="gray"
+        )
+        self.my_ip_label.pack(side="right")
+        
+        # 创建标签页
         self.notebook = ttk.Notebook(main_frame)
         self.notebook.grid(row=1, column=0, sticky="nsew", pady=5)
         
-        # Tab 1: Device Scanner
+        # 标签页1: 快速传输
+        self.create_transfer_tab()
+        
+        # 标签页2: 设备扫描
         self.create_scanner_tab()
         
-        # Tab 2: WiFi Passwords
+        # 标签页3: WiFi密码
         self.create_wifi_tab()
         
-        # Tab 3: File Server
+        # 标签页4: 文件共享
         self.create_file_server_tab()
+    
+    def create_transfer_tab(self):
+        transfer_frame = ttk.Frame(self.notebook, padding="10")
+        self.notebook.add(transfer_frame, text="快速传输")
         
-        # Tab 4: File Transfer
-        self.create_file_transfer_tab()
+        transfer_frame.columnconfigure(0, weight=1)
+        transfer_frame.columnconfigure(1, weight=2)
+        transfer_frame.rowconfigure(1, weight=1)
+        
+        # 文件选择区域
+        top_frame = ttk.Frame(transfer_frame)
+        top_frame.grid(row=0, column=0, columnspan=2, sticky="ew", pady=5)
+        top_frame.columnconfigure(0, weight=1)
+        
+        file_frame = ttk.LabelFrame(top_frame, text="选择要发送的文件", padding="10")
+        file_frame.grid(row=0, column=0, sticky="ew", padx=5)
+        file_frame.columnconfigure(0, weight=1)
+        
+        self.selected_file_var = tk.StringVar()
+        file_entry = ttk.Entry(file_frame, textvariable=self.selected_file_var, state="readonly")
+        file_entry.grid(row=0, column=0, sticky="ew", padx=5)
+        
+        ttk.Button(
+            file_frame,
+            text="浏览...",
+            command=self.select_transfer_file
+        ).grid(row=0, column=1, padx=5)
+        
+        # 设备列表（左侧）
+        device_frame = ttk.LabelFrame(transfer_frame, text="在线设备（自动发现）", padding="5")
+        device_frame.grid(row=1, column=0, sticky="nsew", padx=5, pady=5)
+        device_frame.columnconfigure(0, weight=1)
+        device_frame.rowconfigure(0, weight=1)
+        
+        list_frame = ttk.Frame(device_frame)
+        list_frame.grid(row=0, column=0, sticky="nsew")
+        list_frame.columnconfigure(0, weight=1)
+        list_frame.rowconfigure(0, weight=1)
+        
+        self.device_listbox = tk.Listbox(
+            list_frame,
+            font=("Microsoft YaHei", 10),
+            selectmode="single"
+        )
+        self.device_listbox.grid(row=0, column=0, sticky="nsew")
+        
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.device_listbox.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.device_listbox.config(yscrollcommand=scrollbar.set)
+        
+        self.device_listbox.bind("<Double-Button-1>", lambda e: self.send_to_selected_device())
+        
+        # 按钮
+        btn_frame = ttk.Frame(device_frame)
+        btn_frame.grid(row=1, column=0, pady=5)
+        
+        ttk.Button(
+            btn_frame,
+            text="发送到选中设备",
+            command=self.send_to_selected_device
+        ).pack(side="left", padx=5)
+        
+        ttk.Button(
+            btn_frame,
+            text="刷新列表",
+            command=self.refresh_devices
+        ).pack(side="left", padx=5)
+        
+        # 传输日志（右侧）
+        log_frame = ttk.LabelFrame(transfer_frame, text="传输记录", padding="5")
+        log_frame.grid(row=1, column=1, sticky="nsew", padx=5, pady=5)
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
+        
+        self.transfer_log = scrolledtext.ScrolledText(
+            log_frame,
+            wrap=tk.WORD,
+            font=("Consolas", 9)
+        )
+        self.transfer_log.grid(row=0, column=0, sticky="nsew")
+        
+        # 接收目录设置
+        recv_frame = ttk.LabelFrame(transfer_frame, text="接收设置", padding="5")
+        recv_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=5)
+        recv_frame.columnconfigure(1, weight=1)
+        
+        ttk.Label(recv_frame, text="保存到:").grid(row=0, column=0, sticky="w", padx=5)
+        
+        self.recv_dir_var = tk.StringVar(value=self.receive_dir)
+        recv_entry = ttk.Entry(recv_frame, textvariable=self.recv_dir_var)
+        recv_entry.grid(row=0, column=1, sticky="ew", padx=5)
+        
+        ttk.Button(
+            recv_frame,
+            text="更改...",
+            command=self.change_receive_dir
+        ).grid(row=0, column=2, padx=5)
+        
+        ttk.Button(
+            recv_frame,
+            text="打开文件夹",
+            command=self.open_receive_folder
+        ).grid(row=0, column=3, padx=5)
     
     def create_scanner_tab(self):
         scanner_frame = ttk.Frame(self.notebook, padding="10")
@@ -107,7 +240,7 @@ class LanToolGUI:
         scanner_frame.columnconfigure(0, weight=1)
         scanner_frame.rowconfigure(1, weight=1)
         
-        # Control frame
+        # 控制按钮
         control_frame = ttk.Frame(scanner_frame)
         control_frame.grid(row=0, column=0, sticky="ew", pady=5)
         
@@ -129,7 +262,7 @@ class LanToolGUI:
             command=self.clear_scan_results
         ).pack(side="left", padx=5)
         
-        # Device list
+        # 设备列表
         columns = ("no", "ip", "mac", "hostname")
         self.device_tree = ttk.Treeview(
             scanner_frame,
@@ -148,7 +281,6 @@ class LanToolGUI:
         self.device_tree.column("mac", width=150)
         self.device_tree.column("hostname", width=200)
         
-        # Scrollbar
         scrollbar = ttk.Scrollbar(
             scanner_frame,
             orient="vertical",
@@ -159,14 +291,14 @@ class LanToolGUI:
         self.device_tree.grid(row=1, column=0, sticky="nsew", pady=5)
         scrollbar.grid(row=1, column=1, sticky="ns", pady=5)
         
-        # Log area
+        # 日志区域
         log_frame = ttk.LabelFrame(scanner_frame, text="日志", padding="5")
         log_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=5)
         log_frame.columnconfigure(0, weight=1)
         
         self.scan_log = scrolledtext.ScrolledText(
             log_frame,
-            height=6,
+            height=5,
             wrap=tk.WORD
         )
         self.scan_log.grid(row=0, column=0, sticky="ew")
@@ -178,7 +310,6 @@ class LanToolGUI:
         wifi_frame.columnconfigure(0, weight=1)
         wifi_frame.rowconfigure(1, weight=1)
         
-        # Control frame
         control_frame = ttk.Frame(wifi_frame)
         control_frame.grid(row=0, column=0, sticky="ew", pady=5)
         
@@ -190,7 +321,7 @@ class LanToolGUI:
         
         ttk.Button(
             control_frame,
-            text="导出到文件",
+            text="导出",
             command=self.export_wifi_passwords
         ).pack(side="left", padx=5)
         
@@ -200,7 +331,6 @@ class LanToolGUI:
             command=self.clear_wifi_results
         ).pack(side="left", padx=5)
         
-        # WiFi list
         columns = ("no", "ssid", "password")
         self.wifi_tree = ttk.Treeview(
             wifi_frame,
@@ -227,10 +357,9 @@ class LanToolGUI:
         self.wifi_tree.grid(row=1, column=0, sticky="nsew", pady=5)
         scrollbar.grid(row=1, column=1, sticky="ns", pady=5)
         
-        # Info label
         info_label = ttk.Label(
             wifi_frame,
-            text="提示：此功能仅在Windows系统上可用，且可以查看已保存的WiFi密码",
+            text="提示：此功能仅在Windows系统上可用，可能需要管理员权限。",
             foreground="gray"
         )
         info_label.grid(row=2, column=0, columnspan=2, pady=5)
@@ -239,11 +368,10 @@ class LanToolGUI:
     
     def create_file_server_tab(self):
         server_frame = ttk.Frame(self.notebook, padding="10")
-        self.notebook.add(server_frame, text="文件共享")
+        self.notebook.add(server_frame, text="HTTP文件共享")
         
         server_frame.columnconfigure(1, weight=1)
         
-        # Directory selection
         ttk.Label(server_frame, text="共享目录:").grid(
             row=0, column=0, sticky="w", pady=5
         )
@@ -264,7 +392,6 @@ class LanToolGUI:
             command=self.select_share_directory
         ).grid(row=0, column=1)
         
-        # Port
         ttk.Label(server_frame, text="端口号:").grid(
             row=1, column=0, sticky="w", pady=5
         )
@@ -273,7 +400,6 @@ class LanToolGUI:
             row=1, column=1, sticky="w", pady=5, padx=5
         )
         
-        # Control buttons
         btn_frame = ttk.Frame(server_frame)
         btn_frame.grid(row=2, column=0, columnspan=2, pady=10)
         
@@ -290,7 +416,6 @@ class LanToolGUI:
             command=self.open_in_browser
         ).pack(side="left", padx=5)
         
-        # Status
         status_frame = ttk.LabelFrame(server_frame, text="服务器状态", padding="10")
         status_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=10)
         status_frame.columnconfigure(0, weight=1)
@@ -304,116 +429,9 @@ class LanToolGUI:
         
         self.server_url_label = ttk.Label(status_frame, text="")
         self.server_url_label.grid(row=1, column=0, sticky="w", pady=5)
-        
-        # Instructions
-        instructions = ttk.LabelFrame(server_frame, text="使用说明", padding="10")
-        instructions.grid(row=4, column=0, columnspan=2, sticky="ew", pady=5)
-        
-        ttk.Label(
-            instructions,
-            text="1. 选择要共享的目录\n2. 设置端口号（默认8080）\n3. 点击启动服务器按钮\n4. 在同局域网的其他设备上通过浏览器访问上面的URL\n5. 可以上传和下载文件",
-            justify="left"
-        ).pack(anchor="w")
-    
-    def create_file_transfer_tab(self):
-        transfer_frame = ttk.Frame(self.notebook, padding="10")
-        self.notebook.add(transfer_frame, text="文件传输")
-        
-        transfer_frame.columnconfigure(0, weight=1)
-        
-        # Send File Section
-        send_frame = ttk.LabelFrame(transfer_frame, text="发送文件", padding="10")
-        send_frame.grid(row=0, column=0, sticky="ew", pady=5)
-        send_frame.columnconfigure(1, weight=1)
-        
-        # Target IP
-        ttk.Label(send_frame, text="目标IP:").grid(row=0, column=0, sticky="w", pady=5)
-        self.target_ip_var = tk.StringVar()
-        ttk.Entry(send_frame, textvariable=self.target_ip_var).grid(
-            row=0, column=1, sticky="ew", padx=5, pady=5
-        )
-        
-        # File selection
-        ttk.Label(send_frame, text="文件:").grid(row=1, column=0, sticky="w", pady=5)
-        file_frame = ttk.Frame(send_frame)
-        file_frame.grid(row=1, column=1, sticky="ew", pady=5)
-        file_frame.columnconfigure(0, weight=1)
-        
-        self.send_file_var = tk.StringVar()
-        ttk.Entry(file_frame, textvariable=self.send_file_var).grid(
-            row=0, column=0, sticky="ew", padx=5
-        )
-        ttk.Button(
-            file_frame,
-            text="浏览...",
-            command=self.select_send_file
-        ).grid(row=0, column=1)
-        
-        ttk.Button(
-            send_frame,
-            text="发送文件",
-            command=self.send_file
-        ).grid(row=2, column=1, sticky="w", padx=5, pady=10)
-        
-        # Receive File Section
-        receive_frame = ttk.LabelFrame(transfer_frame, text="接收文件", padding="10")
-        receive_frame.grid(row=1, column=0, sticky="ew", pady=10)
-        receive_frame.columnconfigure(1, weight=1)
-        
-        # Save directory
-        ttk.Label(receive_frame, text="保存目录:").grid(row=0, column=0, sticky="w", pady=5)
-        save_frame = ttk.Frame(receive_frame)
-        save_frame.grid(row=0, column=1, sticky="ew", pady=5)
-        save_frame.columnconfigure(0, weight=1)
-        
-        self.receive_dir_var = tk.StringVar(value=os.getcwd())
-        ttk.Entry(save_frame, textvariable=self.receive_dir_var).grid(
-            row=0, column=0, sticky="ew", padx=5
-        )
-        ttk.Button(
-            save_frame,
-            text="浏览...",
-            command=self.select_receive_directory
-        ).grid(row=0, column=1)
-        
-        # Port
-        ttk.Label(receive_frame, text="端口:").grid(row=1, column=0, sticky="w", pady=5)
-        self.receive_port_var = tk.StringVar(value="9000")
-        ttk.Entry(receive_frame, textvariable=self.receive_port_var, width=10).grid(
-            row=1, column=1, sticky="w", padx=5, pady=5
-        )
-        
-        # Control
-        self.receive_btn = ttk.Button(
-            receive_frame,
-            text="启动接收服务",
-            command=self.toggle_file_receiver
-        )
-        self.receive_btn.grid(row=2, column=1, sticky="w", padx=5, pady=10)
-        
-        self.receive_status_label = ttk.Label(
-            receive_frame,
-            text="接收服务已停止",
-            foreground="red"
-        )
-        self.receive_status_label.grid(row=3, column=1, sticky="w", padx=5)
-        
-        # Log
-        log_frame = ttk.LabelFrame(transfer_frame, text="传输日志", padding="5")
-        log_frame.grid(row=2, column=0, sticky="nsew", pady=5)
-        log_frame.columnconfigure(0, weight=1)
-        log_frame.rowconfigure(0, weight=1)
-        transfer_frame.rowconfigure(2, weight=1)
-        
-        self.transfer_log = scrolledtext.ScrolledText(
-            log_frame,
-            height=8,
-            wrap=tk.WORD
-        )
-        self.transfer_log.grid(row=0, column=0, sticky="nsew")
     
     def create_status_bar(self):
-        self.status_var = tk.StringVar(value="Ready")
+        self.status_var = tk.StringVar(value="就绪")
         status_bar = ttk.Label(
             self.root,
             textvariable=self.status_var,
@@ -427,16 +445,316 @@ class LanToolGUI:
         self.root.update_idletasks()
     
     def log_scan(self, message):
-        self.scan_log.insert("end", f"[{datetime.now().strftime('%H:%M:%S')}] {message}\n")
+        self.scan_log.insert("end", "[" + datetime.now().strftime('%H:%M:%S') + "] " + message + "\n")
         self.scan_log.see("end")
         self.root.update_idletasks()
     
     def log_transfer(self, message):
-        self.transfer_log.insert("end", f"[{datetime.now().strftime('%H:%M:%S')}] {message}\n")
+        self.transfer_log.insert("end", "[" + datetime.now().strftime('%H:%M:%S') + "] " + message + "\n")
         self.transfer_log.see("end")
         self.root.update_idletasks()
     
-    # Utility functions
+    # ==================== 设备发现服务（LocalSend风格） ====================
+    
+    def start_discovery_service(self):
+        """启动设备发现服务"""
+        self.discovery_running = True
+        
+        broadcast_thread = threading.Thread(target=self._broadcast_presence, daemon=True)
+        broadcast_thread.start()
+        
+        listener_thread = threading.Thread(target=self._listen_for_devices, daemon=True)
+        listener_thread.start()
+        
+        cleanup_thread = threading.Thread(target=self._cleanup_devices, daemon=True)
+        cleanup_thread.start()
+        
+        self.log_transfer("设备发现服务已启动")
+    
+    def _broadcast_presence(self):
+        """广播本机存在"""
+        while self.discovery_running:
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                
+                message = json.dumps({
+                    "type": "discovery",
+                    "hostname": self.hostname,
+                    "ip": self.local_ip,
+                    "version": "2.0"
+                })
+                
+                sock.sendto(message.encode(), ('<broadcast>', DISCOVERY_PORT))
+                sock.close()
+                
+                time.sleep(BROADCAST_INTERVAL)
+            except Exception as e:
+                if self.discovery_running:
+                    time.sleep(1)
+    
+    def _listen_for_devices(self):
+        """监听其他设备的广播"""
+        try:
+            self.discovery_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.discovery_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.discovery_socket.bind(('', DISCOVERY_PORT))
+            self.discovery_socket.settimeout(1)
+            
+            while self.discovery_running:
+                try:
+                    data, addr = self.discovery_socket.recvfrom(1024)
+                    ip = addr[0]
+                    
+                    if ip == self.local_ip:
+                        continue
+                    
+                    try:
+                        message = json.loads(data.decode())
+                        if message.get("type") == "discovery":
+                            hostname = message.get("hostname", "未知设备")
+                            self.discovered_devices[ip] = {
+                                "hostname": hostname,
+                                "last_seen": time.time()
+                            }
+                            self.update_device_list()
+                    except:
+                        pass
+                except socket.timeout:
+                    continue
+                except Exception as e:
+                    if self.discovery_running:
+                        break
+        except Exception as e:
+            self.log_transfer("发现服务错误: " + str(e))
+    
+    def _cleanup_devices(self):
+        """清理离线设备"""
+        while self.discovery_running:
+            current_time = time.time()
+            removed = False
+            
+            offline_threshold = 15
+            for ip in list(self.discovered_devices.keys()):
+                if current_time - self.discovered_devices[ip]["last_seen"] > offline_threshold:
+                    del self.discovered_devices[ip]
+                    removed = True
+            
+            if removed:
+                self.update_device_list()
+            
+            time.sleep(5)
+    
+    def update_device_list(self):
+        """更新设备列表显示"""
+        self.root.after(0, self._update_device_list_ui)
+    
+    def _update_device_list_ui(self):
+        """在UI线程更新设备列表"""
+        self.device_listbox.delete(0, tk.END)
+        
+        for ip, info in sorted(self.discovered_devices.items()):
+            hostname = info["hostname"]
+            display_text = hostname + " (" + ip + ")"
+            self.device_listbox.insert(tk.END, display_text)
+        
+        if not self.discovered_devices:
+            self.device_listbox.insert(tk.END, "未发现其他设备...")
+    
+    def refresh_devices(self):
+        """手动刷新设备列表"""
+        self.discovered_devices.clear()
+        self.update_device_list()
+        self.log_transfer("刷新设备列表...")
+    
+    # ==================== 文件传输服务 ====================
+    
+    def start_transfer_service(self):
+        """启动文件接收服务"""
+        self.transfer_running = True
+        
+        thread = threading.Thread(target=self._transfer_listener, daemon=True)
+        thread.start()
+        
+        self.log_transfer("文件接收服务已启动 (端口 " + str(FILE_TRANSFER_PORT) + ")")
+        self.update_status("就绪 - 接收目录: " + self.receive_dir)
+    
+    def _transfer_listener(self):
+        """监听文件传输请求"""
+        try:
+            self.transfer_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.transfer_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.transfer_socket.bind(('0.0.0.0', FILE_TRANSFER_PORT))
+            self.transfer_socket.listen(5)
+            
+            while self.transfer_running:
+                try:
+                    self.transfer_socket.settimeout(1)
+                    client, addr = self.transfer_socket.accept()
+                    
+                    thread = threading.Thread(
+                        target=self._handle_receive,
+                        args=(client, addr),
+                        daemon=True
+                    )
+                    thread.start()
+                except socket.timeout:
+                    continue
+                except Exception as e:
+                    if self.transfer_running:
+                        break
+        except Exception as e:
+            self.log_transfer("传输服务错误: " + str(e))
+    
+    def _handle_receive(self, client_socket, addr):
+        """处理接收到的文件"""
+        try:
+            client_socket.settimeout(30)
+            info_len = int.from_bytes(client_socket.recv(4), 'big')
+            file_info = json.loads(client_socket.recv(info_len).decode())
+            
+            filename = file_info["filename"]
+            filesize = file_info["filesize"]
+            sender = file_info.get("sender", "未知设备")
+            
+            filename = os.path.basename(filename)
+            filepath = os.path.join(self.receive_dir, filename)
+            
+            # 检查重名文件
+            base, ext = os.path.splitext(filename)
+            counter = 1
+            while os.path.exists(filepath):
+                filepath = os.path.join(self.receive_dir, base + "_" + str(counter) + ext)
+                counter += 1
+            
+            self.log_transfer("接收来自 " + sender + " 的文件: " + filename + " (" + self.format_size(filesize) + ")")
+            self.update_status("接收中: " + filename)
+            
+            received = 0
+            with open(filepath, 'wb') as f:
+                while received < filesize:
+                    chunk_size = min(8192, filesize - received)
+                    chunk = client_socket.recv(chunk_size)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    received += len(chunk)
+            
+            client_socket.sendall(b"OK")
+            
+            self.log_transfer("✓ 文件已保存: " + filepath)
+            self.update_status("已接收: " + filename)
+            
+            # 显示通知
+            self.root.after(0, lambda: messagebox.showinfo(
+                "文件接收成功",
+                "来自: " + sender + "\n文件: " + filename + "\n保存位置: " + filepath
+            ))
+            
+        except Exception as e:
+            self.log_transfer("接收失败: " + str(e))
+        finally:
+            client_socket.close()
+    
+    def select_transfer_file(self):
+        """选择要发送的文件"""
+        filename = filedialog.askopenfilename()
+        if filename:
+            self.selected_file_var.set(filename)
+            self.log_transfer("已选择: " + os.path.basename(filename))
+    
+    def send_to_selected_device(self):
+        """发送文件到选中的设备"""
+        selection = self.device_listbox.curselection()
+        if not selection:
+            messagebox.showwarning("提示", "请先选择一个设备")
+            return
+        
+        file_path = self.selected_file_var.get()
+        if not file_path or not os.path.exists(file_path):
+            messagebox.showwarning("提示", "请先选择要发送的文件")
+            return
+        
+        idx = selection[0]
+        if idx >= len(self.discovered_devices):
+            messagebox.showwarning("提示", "无效的设备选择")
+            return
+        
+        target_ip = list(self.discovered_devices.keys())[idx]
+        target_info = self.discovered_devices[target_ip]
+        
+        thread = threading.Thread(
+            target=self._send_file,
+            args=(file_path, target_ip, target_info["hostname"]),
+            daemon=True
+        )
+        thread.start()
+    
+    def _send_file(self, file_path, target_ip, target_name):
+        """发送文件"""
+        try:
+            filename = os.path.basename(file_path)
+            filesize = os.path.getsize(file_path)
+            
+            self.log_transfer("发送 " + filename + " 到 " + target_name + " (" + target_ip + ")...")
+            self.update_status("发送中: " + filename + " -> " + target_name)
+            
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(30)
+            sock.connect((target_ip, FILE_TRANSFER_PORT))
+            
+            file_info = json.dumps({
+                "filename": filename,
+                "filesize": filesize,
+                "sender": self.hostname
+            })
+            
+            info_bytes = file_info.encode()
+            sock.sendall(len(info_bytes).to_bytes(4, 'big'))
+            sock.sendall(info_bytes)
+            
+            sent = 0
+            with open(file_path, 'rb') as f:
+                while True:
+                    chunk = f.read(8192)
+                    if not chunk:
+                        break
+                    sock.sendall(chunk)
+                    sent += len(chunk)
+                    progress = (sent / filesize) * 100
+                    self.update_status("发送进度: " + str(round(progress, 1)) + "%")
+            
+            sock.settimeout(10)
+            ack = sock.recv(2)
+            sock.close()
+            
+            if ack == b"OK":
+                self.log_transfer("✓ 发送成功: " + filename)
+                self.update_status("发送完成: " + filename)
+                self.root.after(0, lambda: messagebox.showinfo("成功", "文件发送成功:\n" + filename))
+            else:
+                raise Exception("未收到确认")
+            
+        except Exception as e:
+            self.log_transfer("✗ 发送失败: " + str(e))
+            self.update_status("发送失败")
+            self.root.after(0, lambda: messagebox.showerror("错误", "发送失败:\n" + str(e)))
+    
+    def change_receive_dir(self):
+        """更改接收目录"""
+        directory = filedialog.askdirectory()
+        if directory:
+            self.receive_dir = directory
+            self.recv_dir_var.set(directory)
+            self.log_transfer("接收目录已更改为: " + directory)
+    
+    def open_receive_folder(self):
+        """打开接收文件夹"""
+        if os.path.exists(self.receive_dir):
+            os.startfile(self.receive_dir)
+    
+    # ==================== 工具函数 ====================
+    
     def get_local_ip(self):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -451,9 +769,17 @@ class LanToolGUI:
         try:
             return socket.gethostbyaddr(ip)[0]
         except:
-            return "Unknown"
+            return "未知"
     
-    # Scanner functions
+    def format_size(self, size):
+        for unit in ['B', 'KB', 'MB', 'GB']:
+            if size < 1024:
+                return str(round(size, 2)) + " " + unit
+            size /= 1024
+        return str(round(size, 2)) + " TB"
+    
+    # ==================== 扫描器功能 ====================
+    
     def start_scan(self):
         thread = threading.Thread(target=self.scan_network, daemon=True)
         thread.start()
@@ -462,7 +788,6 @@ class LanToolGUI:
         self.log_scan("开始扫描网络...")
         self.update_status("正在扫描网络设备...")
         
-        # Clear previous results
         for item in self.device_tree.get_children():
             self.device_tree.delete(item)
         
@@ -470,9 +795,9 @@ class LanToolGUI:
         ip_parts = self.get_local_ip().split('.')
         network_base = '.'.join(ip_parts[:3])
         
-        # Scan using ping
         found_devices = []
         threads = []
+        lock = threading.Lock()
         
         def ping_host(ip):
             try:
@@ -488,18 +813,17 @@ class LanToolGUI:
                 
                 if result.returncode == 0:
                     hostname = self.get_hostname(ip)
-                    found_devices.append({'ip': ip, 'hostname': hostname})
-                    self.log_scan(f"发现设备: {ip} ({hostname})")
+                    with lock:
+                        found_devices.append({'ip': ip, 'hostname': hostname})
+                    self.root.after(0, lambda ip=ip, h=hostname: self.log_scan("发现: " + ip + " (" + h + ")"))
             except:
                 pass
         
-        # Create threads
         for i in range(1, 255):
-            ip = f"{network_base}.{i}"
+            ip = network_base + "." + str(i)
             t = threading.Thread(target=ping_host, args=(ip,))
             threads.append(t)
         
-        # Start in batches
         batch_size = 50
         for i in range(0, len(threads), batch_size):
             batch = threads[i:i+batch_size]
@@ -509,19 +833,16 @@ class LanToolGUI:
                 t.join()
             
             progress = min(100, int((i + batch_size) / len(threads) * 100))
-            self.update_status(f"扫描进度: {progress}%")
+            self.update_status("扫描进度: " + str(progress) + "%")
         
-        # Update UI
         self.scanned_devices = found_devices
         for idx, device in enumerate(found_devices, 1):
-            self.device_tree.insert(
-                "",
-                "end",
-                values=(idx, device['ip'], "N/A", device['hostname'])
-            )
+            self.root.after(0, lambda idx=idx, d=device: self.device_tree.insert(
+                "", "end", values=(idx, d['ip'], "N/A", d['hostname'])
+            ))
         
-        self.log_scan(f"扫描完成，发现 {len(found_devices)} 个设备")
-        self.update_status(f"扫描完成 - 发现 {len(found_devices)} 个设备")
+        self.log_scan("扫描完成。发现 " + str(len(found_devices)) + " 个设备")
+        self.update_status("扫描完成 - 发现 " + str(len(found_devices)) + " 个设备")
     
     def save_scan_results(self):
         if not self.scanned_devices:
@@ -530,13 +851,13 @@ class LanToolGUI:
         
         filename = filedialog.asksaveasfilename(
             defaultextension=".json",
-            filetypes=[("JSON files", "*.json"), ("All files", "*.*")]
+            filetypes=[("JSON文件", "*.json"), ("所有文件", "*.*")]
         )
         
         if filename:
             with open(filename, 'w', encoding='utf-8') as f:
                 json.dump(self.scanned_devices, f, ensure_ascii=False, indent=2)
-            messagebox.showinfo("成功", f"结果已保存到:\n{filename}")
+            messagebox.showinfo("成功", "结果已保存到:\n" + filename)
     
     def clear_scan_results(self):
         for item in self.device_tree.get_children():
@@ -544,7 +865,8 @@ class LanToolGUI:
         self.scanned_devices = []
         self.scan_log.delete(1.0, "end")
     
-    # WiFi functions
+    # ==================== WiFi功能 ====================
+    
     def get_wifi_passwords(self):
         if platform.system() != 'Windows':
             messagebox.showerror("错误", "此功能仅在Windows系统上可用")
@@ -556,17 +878,14 @@ class LanToolGUI:
     def _get_wifi_passwords_thread(self):
         self.update_status("正在获取WiFi密码...")
         
-        # Clear previous
         for item in self.wifi_tree.get_children():
             self.wifi_tree.delete(item)
         self.wifi_data = []
         
         try:
-            # Get profiles using netsh
             command = "netsh wlan show profiles"
             result = subprocess.run(command, capture_output=True, shell=True)
             
-            # Decode output with different encodings
             output = None
             for encoding in ['utf-8', 'gbk', 'gb2312', 'cp936']:
                 try:
@@ -579,7 +898,6 @@ class LanToolGUI:
                 self.update_status("无法解码命令输出")
                 return
             
-            # Find WiFi names - support both English and Chinese
             profiles = re.findall(r"All User Profile\s*:\s(.*)", output)
             if not profiles:
                 profiles = re.findall(r"所有用户配置文件\s*:\s(.*)", output)
@@ -590,16 +908,14 @@ class LanToolGUI:
                 self.update_status("未找到WiFi配置文件")
                 return
             
-            self.update_status(f"找到 {len(wifi_names)} 个WiFi配置")
+            self.update_status("找到 " + str(len(wifi_names)) + " 个WiFi配置")
             
             for idx, wifi_name in enumerate(wifi_names, 1):
                 try:
-                    # Escape special characters in WiFi name
                     safe_name = wifi_name.replace('"', '\\"')
-                    command = f'netsh wlan show profile name="{safe_name}" key=clear'
+                    command = 'netsh wlan show profile name="' + safe_name + '" key=clear'
                     result = subprocess.run(command, capture_output=True, shell=True)
                     
-                    # Decode output
                     profile_output = None
                     for encoding in ['utf-8', 'gbk', 'gb2312', 'cp936']:
                         try:
@@ -611,27 +927,21 @@ class LanToolGUI:
                     if not profile_output:
                         continue
                     
-                    # Find password - try multiple patterns
                     password = None
-                    
-                    # Pattern 1: Key Content (English)
                     match = re.search(r"Key Content\s*:\s*(.+)", profile_output)
                     if match:
                         password = match.group(1).strip()
                     
-                    # Pattern 2: 关键内容 (Chinese)
                     if not password:
                         match = re.search(r"关键内容\s*:\s*(.+)", profile_output)
                         if match:
                             password = match.group(1).strip()
                     
-                    # Pattern 3: Security key (alternative)
                     if not password:
                         match = re.search(r"Security key\s*:\s*(.+)", profile_output)
                         if match:
                             password = match.group(1).strip()
                     
-                    # If no password found, check if it's open network
                     if not password:
                         if "Open" in profile_output or "开放" in profile_output:
                             password = "(开放网络)"
@@ -641,17 +951,16 @@ class LanToolGUI:
                     self.wifi_data.append({'name': wifi_name, 'password': password})
                     self.wifi_tree.insert("", "end", values=(idx, wifi_name, password))
                     
-                    self.update_status(f"[{idx}/{len(wifi_names)}] {wifi_name}")
+                    self.update_status("[" + str(idx) + "/" + str(len(wifi_names)) + "] " + wifi_name)
                     
                 except Exception as e:
-                    self.wifi_data.append({'name': wifi_name, 'password': f"(错误: {str(e)})"})
                     self.wifi_tree.insert("", "end", values=(idx, wifi_name, "(获取失败)"))
             
-            self.update_status(f"已获取 {len(wifi_names)} 个WiFi信息")
+            self.update_status("已获取 " + str(len(wifi_names)) + " 个WiFi密码")
             
         except Exception as e:
-            messagebox.showerror("错误", f"获取WiFi密码失败:\n{str(e)}\n\n请以管理员身份运行程序")
-            self.update_status("获取WiFi密码失败 - 请使用管理员权限运行")
+            messagebox.showerror("错误", "获取WiFi密码失败:\n" + str(e) + "\n\n请以管理员身份运行程序")
+            self.update_status("获取失败 - 请使用管理员权限运行")
     
     def export_wifi_passwords(self):
         if not self.wifi_data:
@@ -660,20 +969,21 @@ class LanToolGUI:
         
         filename = filedialog.asksaveasfilename(
             defaultextension=".json",
-            filetypes=[("JSON files", "*.json"), ("All files", "*.*")]
+            filetypes=[("JSON文件", "*.json"), ("所有文件", "*.*")]
         )
         
         if filename:
             with open(filename, 'w', encoding='utf-8') as f:
                 json.dump(self.wifi_data, f, ensure_ascii=False, indent=2)
-            messagebox.showinfo("成功", f"WiFi密码已导出到:\n{filename}")
+            messagebox.showinfo("成功", "WiFi密码已导出到:\n" + filename)
     
     def clear_wifi_results(self):
         for item in self.wifi_tree.get_children():
             self.wifi_tree.delete(item)
         self.wifi_data = []
     
-    # File server functions
+    # ==================== 文件服务器功能 ====================
+    
     def select_share_directory(self):
         directory = filedialog.askdirectory()
         if directory:
@@ -706,12 +1016,12 @@ class LanToolGUI:
             self.server_btn.config(text="停止服务器")
             self.server_status_label.config(text="服务器运行中", foreground="green")
             
-            url = f"http://{self.get_local_ip()}:{port}"
-            self.server_url_label.config(text=f"访问地址: {url}")
-            self.update_status(f"文件服务器运行中: {url}")
+            url = "http://" + self.get_local_ip() + ":" + str(port)
+            self.server_url_label.config(text="访问地址: " + url)
+            self.update_status("文件服务器运行中: " + url)
             
         except Exception as e:
-            messagebox.showerror("错误", f"启动服务器失败:\n{str(e)}")
+            messagebox.showerror("错误", "启动服务器失败:\n" + str(e))
     
     def stop_file_server(self):
         if self.http_server:
@@ -726,187 +1036,44 @@ class LanToolGUI:
     
     def open_in_browser(self):
         if self.server_running:
-            url = f"http://{self.get_local_ip()}:{self.port_var.get()}"
+            url = "http://" + self.get_local_ip() + ":" + self.port_var.get()
             webbrowser.open(url)
         else:
             messagebox.showwarning("警告", "服务器未运行")
     
-    # File transfer functions
-    def select_send_file(self):
-        filename = filedialog.askopenfilename()
-        if filename:
-            self.send_file_var.set(filename)
+    # ==================== 清理 ====================
     
-    def select_receive_directory(self):
-        directory = filedialog.askdirectory()
-        if directory:
-            self.receive_dir_var.set(directory)
-    
-    def send_file(self):
-        target_ip = self.target_ip_var.get().strip()
-        file_path = self.send_file_var.get().strip()
+    def on_closing(self):
+        """程序关闭时清理"""
+        self.discovery_running = False
+        self.transfer_running = False
         
-        if not target_ip:
-            messagebox.showwarning("警告", "请输入目标IP地址")
-            return
+        if self.discovery_socket:
+            self.discovery_socket.close()
+        if self.transfer_socket:
+            self.transfer_socket.close()
+        if self.http_server:
+            self.http_server.shutdown()
         
-        if not file_path or not os.path.exists(file_path):
-            messagebox.showwarning("警告", "请选择有效的文件")
-            return
-        
-        thread = threading.Thread(
-            target=self._send_file_thread,
-            args=(file_path, target_ip, 9000),
-            daemon=True
-        )
-        thread.start()
-    
-    def _send_file_thread(self, file_path, target_ip, target_port):
-        try:
-            self.log_transfer(f"开始发送文件到 {target_ip}:{target_port}")
-            
-            filename = os.path.basename(file_path)
-            filesize = os.path.getsize(file_path)
-            
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(10)
-            sock.connect((target_ip, target_port))
-            
-            file_info = f"{filename}|{filesize}".encode('utf-8')
-            sock.sendall(len(file_info).to_bytes(4, 'big'))
-            sock.sendall(file_info)
-            
-            sent = 0
-            with open(file_path, 'rb') as f:
-                while True:
-                    chunk = f.read(8192)
-                    if not chunk:
-                        break
-                    sock.sendall(chunk)
-                    sent += len(chunk)
-                    progress = (sent / filesize) * 100
-                    self.update_status(f"发送进度: {progress:.1f}%")
-            
-            sock.close()
-            self.log_transfer(f"文件发送成功: {filename}")
-            messagebox.showinfo("成功", f"文件发送成功:\n{filename}")
-            
-        except Exception as e:
-            self.log_transfer(f"发送失败: {str(e)}")
-            messagebox.showerror("错误", f"发送失败:\n{str(e)}")
-    
-    def toggle_file_receiver(self):
-        if self.file_receiver_running:
-            self.stop_file_receiver()
-        else:
-            self.start_file_receiver()
-    
-    def start_file_receiver(self):
-        try:
-            port = int(self.receive_port_var.get())
-            save_dir = self.receive_dir_var.get()
-            
-            if not os.path.exists(save_dir):
-                os.makedirs(save_dir)
-            
-            self.file_receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.file_receiver_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.file_receiver_socket.bind(('0.0.0.0', port))
-            self.file_receiver_socket.listen(5)
-            self.file_receiver_socket.settimeout(1)
-            
-            self.file_receiver_running = True
-            self.receive_btn.config(text="停止接收服务")
-            self.receive_status_label.config(
-                text=f"接收服务运行中 - 地址: {self.get_local_ip()}:{port}",
-                foreground="green"
-            )
-            
-            self.log_transfer(f"接收服务启动: {self.get_local_ip()}:{port}")
-            self.update_status(f"文件接收服务运行中: {self.get_local_ip()}:{port}")
-            
-            # Start receiver thread
-            thread = threading.Thread(target=self._file_receiver_loop, args=(save_dir,), daemon=True)
-            thread.start()
-            
-        except Exception as e:
-            messagebox.showerror("错误", f"启动接收服务失败:\n{str(e)}")
-    
-    def _file_receiver_loop(self, save_dir):
-        while self.file_receiver_running:
-            try:
-                client, addr = self.file_receiver_socket.accept()
-                self.log_transfer(f"连接来自: {addr[0]}")
-                
-                thread = threading.Thread(
-                    target=self._handle_incoming_file,
-                    args=(client, save_dir),
-                    daemon=True
-                )
-                thread.start()
-            except socket.timeout:
-                continue
-            except Exception as e:
-                if self.file_receiver_running:
-                    self.log_transfer(f"接收错误: {str(e)}")
-                break
-    
-    def _handle_incoming_file(self, client_socket, save_dir):
-        try:
-            info_len = int.from_bytes(client_socket.recv(4), 'big')
-            file_info = client_socket.recv(info_len).decode('utf-8')
-            filename, filesize = file_info.split('|')
-            filesize = int(filesize)
-            
-            filename = os.path.basename(filename)
-            filepath = os.path.join(save_dir, filename)
-            
-            self.log_transfer(f"接收文件: {filename} ({filesize} bytes)")
-            
-            received = 0
-            with open(filepath, 'wb') as f:
-                while received < filesize:
-                    chunk = client_socket.recv(8192)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    received += len(chunk)
-            
-            self.log_transfer(f"文件接收完成: {filepath}")
-            messagebox.showinfo("成功", f"接收到文件:\n{filename}")
-            
-        except Exception as e:
-            self.log_transfer(f"接收失败: {str(e)}")
-        finally:
-            client_socket.close()
-    
-    def stop_file_receiver(self):
-        self.file_receiver_running = False
-        if self.file_receiver_socket:
-            self.file_receiver_socket.close()
-            self.file_receiver_socket = None
-        
-        self.receive_btn.config(text="启动接收服务")
-        self.receive_status_label.config(text="接收服务已停止", foreground="red")
-        self.log_transfer("接收服务已停止")
-        self.update_status("文件接收服务已停止")
+        self.root.destroy()
     
     def show_about(self):
         messagebox.showinfo(
             "关于",
-            "局域网设备管理工具 v1.0\n\n"
+            "局域网设备管理工具 v2.0\n\n"
             "功能:\n"
-            "- 扫描局域网设备\n"
+            "- 自动发现局域网设备 (LocalSend风格)\n"
+            "- 快速文件传输\n"
+            "- 网络设备扫描\n"
             "- 查看已保存的WiFi密码\n"
-            "- HTTP文件共享服务\n"
-            "- 设备间文件传输\n\n"
-            "注意: 部分功能需要管理员权限"
+            "- HTTP文件共享服务\n\n"
+            "注意: WiFi功能需要管理员权限"
         )
 
 
 class FileServerHandler(SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
-        pass  # Disable default logging
+        pass
     
     def do_GET(self):
         if self.path == '/' or self.path == '/list':
@@ -934,7 +1101,7 @@ class FileServerHandler(SimpleHTTPRequestHandler):
             filename = os.path.basename(filepath)
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream')
-            self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+            self.send_header('Content-Disposition', 'attachment; filename="' + filename + '"')
             self.send_header('Content-Length', str(len(content)))
             self.end_headers()
             self.wfile.write(content)
@@ -945,40 +1112,36 @@ class FileServerHandler(SimpleHTTPRequestHandler):
         server = self.server
         shared_dir = getattr(server, 'shared_directory', '.')
         
-        html = f"""<!DOCTYPE html>
+        html = """<!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
-    <title>File Sharing</title>
+    <title>文件共享</title>
     <style>
-        body {{ font-family: Arial, sans-serif; margin: 40px; background: #f5f5f5; }}
-        .container {{ max-width: 800px; margin: 0 auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }}
-        h1 {{ color: #333; border-bottom: 2px solid #4CAF50; padding-bottom: 10px; }}
-        .upload-section {{ background: #e8f5e9; padding: 20px; border-radius: 8px; margin: 20px 0; }}
-        .file-list {{ margin-top: 20px; }}
-        .file-item {{ padding: 10px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; }}
-        .file-item:hover {{ background: #f9f9f9; }}
-        .btn {{ background: #4CAF50; color: white; padding: 8px 16px; text-decoration: none; border-radius: 4px; display: inline-block; margin: 5px; border: none; cursor: pointer; }}
-        .btn:hover {{ background: #45a049; }}
-        .info {{ color: #666; font-size: 14px; margin: 10px 0; }}
+        body { font-family: Arial, sans-serif; margin: 40px; background: #f5f5f5; }
+        .container { max-width: 800px; margin: 0 auto; background: white; padding: 20px; border-radius: 8px; }
+        h1 { color: #333; border-bottom: 2px solid #4CAF50; padding-bottom: 10px; }
+        .upload-section { background: #e8f5e9; padding: 20px; border-radius: 8px; margin: 20px 0; }
+        .file-list { margin-top: 20px; }
+        .file-item { padding: 10px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; }
+        .btn { background: #4CAF50; color: white; padding: 8px 16px; text-decoration: none; border-radius: 4px; border: none; cursor: pointer; }
+        .btn:hover { background: #45a049; }
     </style>
 </head>
 <body>
     <div class="container">
-        <h1>File Sharing</h1>
-        <div class="info">
-            <p><strong>Server:</strong> {self.server.server_address[0]}:{self.server.server_address[1]}</p>
-            <p><strong>Directory:</strong> {os.path.abspath(shared_dir)}</p>
-        </div>
+        <h1>文件共享</h1>
+        <p>服务器: """ + self.server.server_address[0] + """:""" + str(self.server.server_address[1]) + """</p>
+        <p>目录: """ + os.path.abspath(shared_dir) + """</p>
         <div class="upload-section">
-            <h3>Upload File</h3>
+            <h3>上传文件</h3>
             <form action="/upload" method="post" enctype="multipart/form-data">
                 <input type="file" name="file" multiple>
-                <button type="submit" class="btn">Upload</button>
+                <button type="submit" class="btn">上传</button>
             </form>
         </div>
         <div class="file-list">
-            <h3>File List</h3>
+            <h3>文件列表</h3>
 """
         
         try:
@@ -993,14 +1156,11 @@ class FileServerHandler(SimpleHTTPRequestHandler):
             if files:
                 for filename, size, filepath in files:
                     encoded_path = quote(filepath)
-                    html += f'''<div class="file-item">
-                <span>{filename} <small style="color: #999;">({size})</small></span>
-                <a href="/download/{encoded_path}" class="btn">Download</a>
-            </div>'''
+                    html += '<div class="file-item"><span>' + filename + ' (' + size + ')</span><a href="/download/' + encoded_path + '" class="btn">下载</a></div>'
             else:
-                html += '<p style="color: #999;">Directory is empty</p>'
+                html += '<p style="color: #999;">目录为空</p>'
         except Exception as e:
-            html += f'<p style="color: red;">Error: {e}</p>'
+            html += '<p style="color: red;">错误: ' + str(e) + '</p>'
         
         html += """</div></div></body></html>"""
         
@@ -1050,7 +1210,7 @@ class FileServerHandler(SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.end_headers()
-            self.wfile.write(b"<html><body><h1>Upload Successful!</h1><a href='/'>Back</a></body></html>")
+            self.wfile.write("<html><body><h1>上传成功!</h1><a href='/'>返回</a></body></html>".encode('utf-8'))
             
         except Exception as e:
             self.send_error(500, str(e))
@@ -1058,9 +1218,9 @@ class FileServerHandler(SimpleHTTPRequestHandler):
     def format_size(self, size):
         for unit in ['B', 'KB', 'MB', 'GB']:
             if size < 1024:
-                return f"{size:.2f} {unit}"
+                return str(round(size, 2)) + " " + unit
             size /= 1024
-        return f"{size:.2f} TB"
+        return str(round(size, 2)) + " TB"
 
 
 class CustomHTTPServer(HTTPServer):
