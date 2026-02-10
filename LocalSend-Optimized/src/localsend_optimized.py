@@ -6,16 +6,394 @@ LocalSend 优化版 - 简洁日志 + LocalSend风格链接分享
 
 import os
 import sys
+
+# 防止命令行弹窗 - 重定向标准输出和错误输出
+if hasattr(sys, 'frozen'):
+    # PyInstaller打包后的处理
+    import io
+    sys.stdout = io.StringIO()
+    sys.stderr = io.StringIO()
 import socket
 import threading
 import json
 import time
 import struct
+import subprocess
+import platform
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, scrolledtext
 import webbrowser
+
+# Windows平台防止弹出终端
+CREATE_NO_WINDOW = 0x08000000 if platform.system() == 'Windows' else 0
+
+
+class FirewallManager:
+    """防火墙管理工具"""
+    
+    @staticmethod
+    def is_windows():
+        return platform.system() == 'Windows'
+    
+    @staticmethod
+    def check_ports_binding():
+        """检查端口是否能成功绑定"""
+        ports = {
+            '文件传输': TRANSFER_PORT,
+            '链接分享': LINK_SHARE_PORT,
+            '设备发现': DISCOVERY_PORT
+        }
+        results = {}
+        for name, port in ports.items():
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(('', port))
+                results[name] = ('成功', port)
+            except Exception as e:
+                results[name] = ('失败', str(e))
+            finally:
+                if sock:
+                    sock.close()
+        return results
+    
+    @staticmethod
+    def get_executable_path():
+        """获取当前可执行文件路径"""
+        if hasattr(sys, 'frozen'):
+            return sys.executable
+        return os.path.abspath(__file__)
+    
+    @staticmethod
+    def check_firewall_rule_exists():
+        """检查是否已存在防火墙规则"""
+        if not FirewallManager.is_windows():
+            return True
+        try:
+            exe_path = FirewallManager.get_executable_path()
+            result = subprocess.run(
+                ['netsh', 'advfirewall', 'firewall', 'show', 'rule', 'name="LocalSend"'],
+                capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
+            )
+            return exe_path in result.stdout
+        except:
+            return False
+    
+    @staticmethod
+    def add_firewall_rule():
+        """添加防火墙规则，返回(success, message)"""
+        if not FirewallManager.is_windows():
+            return True, "非Windows系统，无需添加规则"
+        
+        exe_path = FirewallManager.get_executable_path()
+        
+        try:
+            # 先删除旧规则（如果存在）
+            subprocess.run(
+                ['netsh', 'advfirewall', 'firewall', 'delete', 'rule', 'name="LocalSend"'],
+                capture_output=True, creationflags=CREATE_NO_WINDOW
+            )
+            
+            # 添加新规则
+            result = subprocess.run(
+                ['netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                 'name="LocalSend"', 'dir=in', 'action=allow',
+                 f'program="{exe_path}"', 'enable=yes', 'profile=any'],
+                capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
+            )
+            
+            if result.returncode == 0:
+                return True, "防火墙规则添加成功"
+            else:
+                return False, f"添加失败: {result.stderr}"
+        except Exception as e:
+            return False, f"错误: {e}"
+    
+    @staticmethod
+    def is_admin():
+        """检查是否以管理员权限运行"""
+        if not FirewallManager.is_windows():
+            return True
+        try:
+            import ctypes
+            return ctypes.windll.shell32.IsUserAnAdmin()
+        except:
+            return False
+    
+    @staticmethod
+    def check_firewall_status():
+        """检查Windows防火墙状态"""
+        if not FirewallManager.is_windows():
+            return "not_windows"
+        
+        try:
+            # 检查各个网络配置文件的防火墙状态
+            result = subprocess.run([
+                'netsh', 'advfirewall', 'show', 'allprofiles', 'state'
+            ], capture_output=True, text=True, encoding='utf-8', errors='ignore',
+               creationflags=subprocess.CREATE_NO_WINDOW)
+            
+            if result.returncode == 0:
+                output = result.stdout
+                # 检查各个网络的防火墙状态
+                domain_enabled = '域配置文件' in output and '状态' in output and '启用' in output
+                private_enabled = '专用配置文件' in output and '状态' in output and '启用' in output
+                public_enabled = '公用配置文件' in output and '状态' in output and '启用' in output
+                
+                # 如果域或专用网络启用防火墙，就认为是开启状态
+                if domain_enabled or private_enabled:
+                    return "enabled"
+                else:
+                    return "disabled"
+            else:
+                return "error"
+        except:
+            return "error"
+    
+    @staticmethod
+    def disable_firewall():
+        """禁用Windows防火墙 - 仅关闭域和专用网络，不操作公用网络"""
+        if not FirewallManager.is_windows():
+            return False
+        
+        if not FirewallManager.is_admin():
+            return False
+        
+        try:
+            # 仅禁用域网络（domain）和专用网络（private）的防火墙
+            # 不操作公用网络（public）
+            results = []
+            
+            # 关闭域网络防火墙
+            result_domain = subprocess.run([
+                'netsh', 'advfirewall', 'set', 'domainprofile', 'state', 'off'
+            ], capture_output=True, text=True, encoding='utf-8', errors='ignore',
+               creationflags=subprocess.CREATE_NO_WINDOW)
+            results.append(result_domain.returncode == 0)
+            
+            # 关闭专用网络防火墙
+            result_private = subprocess.run([
+                'netsh', 'advfirewall', 'set', 'privateprofile', 'state', 'off'
+            ], capture_output=True, text=True, encoding='utf-8', errors='ignore',
+               creationflags=subprocess.CREATE_NO_WINDOW)
+            results.append(result_private.returncode == 0)
+            
+            return all(results)
+        except:
+            return False
+    
+    @staticmethod
+    def enable_firewall():
+        """启用Windows防火墙 - 仅开启域和专用网络，不操作公用网络"""
+        if not FirewallManager.is_windows():
+            return False
+        
+        if not FirewallManager.is_admin():
+            return False
+        
+        try:
+            # 仅启用域网络（domain）和专用网络（private）的防火墙
+            # 不操作公用网络（public）
+            results = []
+            
+            # 开启域网络防火墙
+            result_domain = subprocess.run([
+                'netsh', 'advfirewall', 'set', 'domainprofile', 'state', 'on'
+            ], capture_output=True, text=True, encoding='utf-8', errors='ignore',
+               creationflags=subprocess.CREATE_NO_WINDOW)
+            results.append(result_domain.returncode == 0)
+            
+            # 开启专用网络防火墙
+            result_private = subprocess.run([
+                'netsh', 'advfirewall', 'set', 'privateprofile', 'state', 'on'
+            ], capture_output=True, text=True, encoding='utf-8', errors='ignore',
+               creationflags=subprocess.CREATE_NO_WINDOW)
+            results.append(result_private.returncode == 0)
+            
+            return all(results)
+        except:
+            return False
+    
+    @staticmethod
+    def diagnose_network():
+        """全面网络诊断，返回 (results列表, issues列表)"""
+        results = []
+        issues = []
+        
+        # 检查管理员权限
+        is_admin = FirewallManager.is_admin()
+        results.append(f"管理员权限: {'✓ 是' if is_admin else '✗ 否'}")
+        if not is_admin:
+            issues.append(("提示", "未以管理员权限运行，防火墙相关功能将受限（可点击时自动申请）"))
+        
+        # 检查IP地址
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(2)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            results.append(f"本机IP: {ip}")
+            
+            if ip.startswith("127."):
+                issues.append(("严重", f"IP为回环地址 {ip}，网络未连接"))
+            elif ip.startswith("169.254."):
+                issues.append(("严重", f"IP为自动配置地址 {ip}，DHCP失败"))
+            else:
+                results.append("✓ IP地址正常")
+        except Exception as e:
+            issues.append(("严重", f"无法获取IP: {e}"))
+        
+        # 检查端口绑定
+        ports = {'设备发现': DISCOVERY_PORT, '文件传输': TRANSFER_PORT, '链接分享': LINK_SHARE_PORT}
+        for name, port in ports.items():
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(('', port))
+                results.append(f"✓ {name}端口 {port}: 可用")
+            except Exception as e:
+                results.append(f"✗ {name}端口 {port}: 被占用")
+                issues.append(("严重", f"{name}端口 {port} 被占用"))
+            finally:
+                if sock:
+                    sock.close()
+        
+        # 检查防火墙规则
+        if FirewallManager.is_windows():
+            has_rule = FirewallManager.check_firewall_rule_exists()
+            results.append(f"防火墙规则: {'✓ 已存在' if has_rule else '✗ 未找到'}")
+            if not has_rule:
+                issues.append(("警告", "缺少防火墙规则，其他设备可能无法连接"))
+        
+        return results, issues
+    
+    @staticmethod
+    def run_diagnostics_with_gui(parent_root, show_dialog=True):
+        """运行诊断并在GUI中显示结果"""
+        results, issues = FirewallManager.diagnose_network()
+        
+        if not show_dialog:
+            return results, issues
+        
+        # 创建诊断结果对话框
+        dialog = tk.Toplevel(parent_root)
+        dialog.title("网络诊断报告")
+        dialog.geometry("550x450")
+        dialog.transient(parent_root)
+        
+        # 标题
+        ttk.Label(dialog, text="🔍 网络诊断报告", 
+                 font=('Microsoft YaHei', 14, 'bold')).pack(pady=10)
+        
+        # 结果文本框
+        text = scrolledtext.ScrolledText(dialog, wrap=tk.WORD, padx=10, pady=10, height=15)
+        text.pack(fill="both", expand=True, padx=15, pady=5)
+        
+        report = "=" * 45 + "\n"
+        report += "诊断结果:\n"
+        report += "=" * 45 + "\n\n"
+        for r in results:
+            report += f"  {r}\n"
+        
+        if issues:
+            report += "\n" + "=" * 45 + "\n"
+            report += f"发现 {len(issues)} 个问题:\n"
+            report += "=" * 45 + "\n\n"
+            for severity, issue in issues:
+                icon = "🔴" if severity == "严重" else "⚠️" if severity == "警告" else "ℹ️"
+                report += f"  {icon} [{severity}] {issue}\n"
+        else:
+            report += "\n✓ 未发现明显问题\n"
+        
+        text.insert('1.0', report)
+        text.config(state='disabled')
+        
+        # 按钮区域
+        btn_frame = ttk.Frame(dialog)
+        btn_frame.pack(pady=15)
+        
+        has_issues = len(issues) > 0
+        is_admin = FirewallManager.is_admin()
+        
+        if has_issues and is_admin:
+            ttk.Button(btn_frame, text="🔧 一键修复", 
+                      command=lambda: [dialog.destroy(), FirewallManager.fix_with_gui(parent_root)]).pack(side="left", padx=5)
+        
+        ttk.Button(btn_frame, text="关闭", command=dialog.destroy).pack(side="left", padx=5)
+        
+        return results, issues
+    
+    @staticmethod
+    def fix_with_gui(parent_root):
+        """执行修复并在GUI中显示结果"""
+        exe_path = FirewallManager.get_executable_path()
+        
+        progress_dialog = tk.Toplevel(parent_root)
+        progress_dialog.title("正在修复...")
+        progress_dialog.geometry("400x200")
+        progress_dialog.transient(parent_root)
+        
+        ttk.Label(progress_dialog, text="正在修复网络设置...", 
+                 font=('Microsoft YaHei', 12)).pack(pady=20)
+        
+        progress = ttk.Progressbar(progress_dialog, mode='indeterminate', length=300)
+        progress.pack(pady=10)
+        progress.start()
+        
+        status_label = ttk.Label(progress_dialog, text="添加防火墙规则...")
+        status_label.pack(pady=10)
+        
+        def do_fix():
+            messages = []
+            
+            # 1. 添加防火墙规则
+            try:
+                # 删除旧规则
+                subprocess.run(
+                    ['netsh', 'advfirewall', 'firewall', 'delete', 'rule', 'name="LocalSend"'],
+                    capture_output=True, text=True, encoding='utf-8', errors='ignore',
+                    creationflags=CREATE_NO_WINDOW
+                )
+                # 添加新规则
+                result = subprocess.run(
+                    ['netsh', 'advfirewall', 'firewall', 'add', 'rule',
+                     'name="LocalSend"', 'dir=in', 'action=allow',
+                     f'program="{exe_path}"', 'enable=yes', 'profile=any'],
+                    capture_output=True, text=True, encoding='utf-8', errors='ignore',
+                    creationflags=CREATE_NO_WINDOW
+                )
+                if result.returncode == 0:
+                    messages.append("✓ 防火墙规则添加成功")
+                else:
+                    messages.append(f"✗ 防火墙规则添加失败: {result.stderr}")
+            except Exception as e:
+                messages.append(f"✗ 防火墙规则错误: {e}")
+            
+            # 2. 刷新DNS
+            try:
+                subprocess.run(['ipconfig', '/flushdns'], 
+                              capture_output=True, text=True, encoding='utf-8', errors='ignore',
+                              creationflags=CREATE_NO_WINDOW)
+                messages.append("✓ DNS缓存已刷新")
+            except:
+                messages.append("✗ DNS缓存刷新失败")
+            
+            parent_root.after(0, lambda: finish_fix(messages))
+        
+        def finish_fix(messages):
+            progress_dialog.destroy()
+            
+            result_text = "修复结果:\n\n" + "\n".join(messages)
+            result_text += "\n\n建议重启程序后测试接收功能。"
+            
+            messagebox.showinfo("修复完成", result_text)
+        
+        threading.Thread(target=do_fix, daemon=True).start()
 
 # 配置
 DISCOVERY_PORT = 53317
@@ -33,7 +411,14 @@ class LocalSendApp:
         self.root.minsize(900, 700)
         
         # 信息
+        # 尝试多次获取有效IP（避免初始化时网络未就绪）
         self.my_ip = self.get_local_ip()
+        retry_count = 0
+        while self.my_ip == "127.0.0.1" and retry_count < 3:
+            time.sleep(1)
+            self.my_ip = self.get_local_ip()
+            retry_count += 1
+        
         self.my_name = socket.gethostname()
         self.alias = self.my_name
         
@@ -83,10 +468,16 @@ class LocalSendApp:
         
         right = ttk.Frame(header)
         right.pack(side="right")
+        
+        # 添加防火墙状态按钮
+        self.firewall_btn = ttk.Button(right, text="🔒 防火墙", 
+                                       command=self.show_firewall_menu)
+        self.firewall_btn.pack(side="right", padx=5)
+        
         self.alias_var = tk.StringVar(value=self.alias)
-        ttk.Entry(right, textvariable=self.alias_var, width=20).pack()
+        ttk.Entry(right, textvariable=self.alias_var, width=20).pack(side="right", padx=5)
         ttk.Label(right, text="设备名称", font=('Microsoft YaHei', 8),
-                 foreground="gray").pack()
+                 foreground="gray").pack(side="right")
         
         # 标签页
         notebook = ttk.Notebook(main)
@@ -342,21 +733,78 @@ class LocalSendApp:
         t = datetime.now().strftime('%H:%M:%S')
         self.log_text.insert('end', f"[{t}] {msg}\n")
         self.log_text.see('end')
-        print(f"[{t}] {msg}")
+        # 注释掉print语句避免命令行弹窗
+        # print(f"[{t}] {msg}")
     
     def get_local_ip(self):
-        """获取本地IP"""
+        """获取本地IP - 优先获取物理网卡IP，过滤虚拟机网卡"""
+        import subprocess
+        import re
+        
+        # 虚拟机网卡关键词
+        vm_keywords = ['vmware', 'virtual', 'vbox', 'hyper-v', 'vmnet', 
+                       'virtualbox', 'docker', 'wsl', 'loopback', 'pseudo']
+        
+        # 方法1: 通过UDP连接
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(2)
             s.connect(("8.8.8.8", 80))
             ip = s.getsockname()[0]
             s.close()
-            return ip
+            if ip and not ip.startswith('127.') and not ip.startswith('169.254.'):
+                if not self._is_vm_ip(ip):
+                    return ip
         except:
-            try:
-                return socket.gethostbyname(socket.gethostname())
-            except:
-                return "127.0.0.1"
+            pass
+        
+        # 方法2: 通过ipconfig解析
+        try:
+            result = subprocess.run(['ipconfig'], capture_output=True, text=True, 
+                                   encoding='utf-8', errors='ignore', creationflags=subprocess.CREATE_NO_WINDOW)
+            if result.returncode == 0:
+                lines = result.stdout.split('\n')
+                current_adapter = ""
+                for line in lines:
+                    line_lower = line.lower()
+                    if '适配器' in line or 'adapter' in line_lower:
+                        current_adapter = line_lower
+                    ipv4_match = re.search(r'ipv4.*[\s:]+(\d+\.\d+\.\d+\.\d+)', line_lower)
+                    if ipv4_match:
+                        ip = ipv4_match.group(1)
+                        if ip.startswith('127.') or ip.startswith('169.254.'):
+                            continue
+                        is_vm = any(kw in current_adapter for kw in vm_keywords)
+                        if not is_vm:
+                            return ip
+        except:
+            pass
+        
+        # 方法3: 备用
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except:
+            return "127.0.0.1"
+    
+    def _is_vm_ip(self, ip):
+        """检查IP是否属于虚拟机网卡"""
+        import subprocess
+        try:
+            result = subprocess.run(['ipconfig'], capture_output=True, text=True,
+                                   encoding='utf-8', errors='ignore', creationflags=subprocess.CREATE_NO_WINDOW)
+            if result.returncode == 0:
+                lines = result.stdout.split('\n')
+                current_adapter = ""
+                vm_keywords = ['vmware', 'virtual', 'vbox', 'hyper-v', 'vmnet', 
+                               'virtualbox', 'docker', 'wsl', 'loopback']
+                for line in lines:
+                    if '适配器' in line or 'adapter' in line.lower():
+                        current_adapter = line.lower()
+                    if ip in line:
+                        return any(kw in current_adapter for kw in vm_keywords)
+        except:
+            pass
+        return False
     
     # ==================== 网络服务 ====================
     
@@ -378,11 +826,258 @@ class LocalSendApp:
         threading.Thread(target=self.link_share_listener, daemon=True).start()
         
         self.log(f"服务已启动 | IP: {self.my_ip}")
+        
+        # 延迟检查服务状态和防火墙
+        self.root.after(2000, self.check_service_status)
+    
+    def check_service_status(self):
+        """检查服务状态和防火墙"""
+        # 检查端口绑定
+        port_status = FirewallManager.check_ports_binding()
+        
+        failed_ports = [name for name, (status, _) in port_status.items() if status == '失败']
+        
+        if failed_ports:
+            self.log(f"[!] 端口绑定失败: {', '.join(failed_ports)}，可能是端口被其他程序占用。")
+            return
+        
+        # 检查防火墙规则 - 静默检查，只在日志中记录
+        if not FirewallManager.check_firewall_rule_exists():
+            self.log("[!] 未找到防火墙规则，其他设备可能无法连接。请到防火墙菜单中手动添加。")
+    
+    def show_firewall_warning(self):
+        """显示防火墙警告对话框"""
+        warning_msg = (
+            "⚠️ 防火墙检测警告\n\n"
+            "系统检测到可能缺少防火墙规则。\n"
+            "这可能导致其他设备无法向您发送文件或使用分享码下载。\n\n"
+            "原因:\n"
+            "• Windows 防火墙可能阻止了入站连接\n"
+            "• 其他安全软件可能拦截了连接\n\n"
+            "解决方案:\n"
+            "1. 点击\"添加防火墙规则\"自动修复（需要管理员权限）\n"
+            "2. 或手动在防火墙设置中允许此程序\n"
+            "3. 或临时关闭防火墙测试"
+        )
+        
+        result = messagebox.askyesno("防火墙检测", warning_msg + "\n\n是否立即添加防火墙规则？")
+        if result:
+            self.add_firewall_rule_with_ui()
+    
+    def restart_as_admin(self, prompt="此操作需要管理员权限"):
+        """以管理员权限重新启动程序"""
+        try:
+            import ctypes
+            import sys
+            
+            result = messagebox.askyesno("需要管理员权限",
+                f"{prompt}\n\n"
+                "是否立即以管理员身份重新启动程序？\n\n"
+                "点击'是'将重启程序（需要管理员权限确认）\n"
+                "点击'否'取消操作")
+            
+            if result:
+                # 使用 ShellExecuteW 以管理员权限重新启动
+                ctypes.windll.shell32.ShellExecuteW(
+                    None, 
+                    "runas",  # 请求管理员权限
+                    sys.executable,
+                    f'"{sys.argv[0]}"',
+                    None,
+                    1  # SW_SHOWNORMAL
+                )
+                # 关闭当前实例
+                self.root.destroy()
+                sys.exit(0)
+            
+            return False
+        except Exception as e:
+            messagebox.showerror("错误", f"请求管理员权限失败: {e}")
+            return False
+    
+    def add_firewall_rule_with_ui(self):
+        """通过UI添加防火墙规则 - 支持动态请求管理员权限"""
+        if not FirewallManager.is_admin():
+            return self.restart_as_admin("添加防火墙规则需要管理员权限。")
+        
+        success, msg = FirewallManager.add_firewall_rule()
+        if success:
+            messagebox.showinfo("成功", 
+                f"{msg}\n\n"
+                f"现在其他设备应该可以正常向您发送文件了。\n"
+                f"如果仍有问题，请检查其他安全软件设置。")
+        else:
+            messagebox.showerror("失败", 
+                f"添加防火墙规则失败:\n{msg}\n\n"
+                f"请手动在Windows防火墙中添加规则，允许程序:\n"
+                f"{FirewallManager.get_executable_path()}")
+    
+    def fix_with_admin_check(self):
+        """一键修复 - 支持动态请求管理员权限"""
+        if not FirewallManager.is_admin():
+            return self.restart_as_admin("一键修复网络需要管理员权限。")
+        return FirewallManager.fix_with_gui(self.root)
+    
+    def show_firewall_menu(self):
+        """显示防火墙菜单"""
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="🔍 网络诊断", 
+                        command=lambda: FirewallManager.run_diagnostics_with_gui(self.root))
+        menu.add_command(label="🔧 一键修复", 
+                        command=self.fix_with_admin_check)
+        menu.add_separator()
+        
+        # 添加关闭/开启防火墙菜单项
+        fw_status = FirewallManager.check_firewall_status()
+        if fw_status == "enabled":
+            menu.add_command(label="🔥 关闭防火墙 (域/专用)", command=self.toggle_firewall)
+        elif fw_status == "disabled":
+            menu.add_command(label="🛡️ 开启防火墙 (域/专用)", command=self.toggle_firewall)
+        else:
+            menu.add_command(label="❓ 防火墙状态未知", command=self.toggle_firewall)
+        
+        menu.add_separator()
+        menu.add_command(label="检查服务状态", command=self.show_service_status)
+        menu.add_command(label="测试接收功能", command=self.test_receive_function)
+        
+        # 显示菜单
+        try:
+            menu.post(self.firewall_btn.winfo_rootx(), 
+                     self.firewall_btn.winfo_rooty() + self.firewall_btn.winfo_height())
+        except:
+            pass
+    
+    def toggle_firewall(self):
+        """切换防火墙状态 - 仅操作域和专用网络，支持动态请求管理员权限"""
+        # 检查管理员权限
+        if not FirewallManager.is_admin():
+            return self.restart_as_admin("修改防火墙设置需要管理员权限。")
+        
+        try:
+            # 检查当前状态
+            current_status = FirewallManager.check_firewall_status()
+            
+            if current_status == "enabled":
+                # 尝试关闭防火墙
+                result = messagebox.askyesno(
+                    "关闭防火墙",
+                    "确定要关闭Windows防火墙吗？\n\n"
+                    "⚠️ 此操作将关闭域网络和专用网络的防火墙，\n"
+                    "公用网络防火墙保持不变。\n\n"
+                    "关闭后可解决设备发现和文件传输问题，\n"
+                    "但可能降低系统安全性。"
+                )
+                
+                if result:
+                    success = FirewallManager.disable_firewall()
+                    if success:
+                        messagebox.showinfo("成功", "防火墙已关闭！\n\n"
+                                          "域网络和专用网络的防火墙已关闭，\n"
+                                          "公用网络保持不变。")
+                        self.log("✅ 域网络/专用网络防火墙已关闭")
+                    else:
+                        messagebox.showerror("失败", "关闭防火墙失败！")
+                        self.log("❌ 关闭防火墙失败")
+            
+            elif current_status == "disabled":
+                # 开启防火墙
+                result = messagebox.askyesno(
+                    "开启防火墙",
+                    "确定要开启Windows防火墙吗？\n\n"
+                    "将开启域网络和专用网络的防火墙。"
+                )
+                
+                if result:
+                    success = FirewallManager.enable_firewall()
+                    if success:
+                        messagebox.showinfo("成功", "防火墙已开启！\n\n"
+                                          "域网络和专用网络的防火墙已开启。")
+                        self.log("✅ 域网络/专用网络防火墙已开启")
+                    else:
+                        messagebox.showerror("失败", "开启防火墙失败！\n\n请以管理员身份运行程序。")
+                        self.log("❌ 开启防火墙失败")
+            
+            else:
+                messagebox.showwarning("状态未知", "无法确定防火墙当前状态，请手动检查。")
+                
+        except Exception as e:
+            messagebox.showerror("错误", f"切换防火墙状态时出错：{e}")
+            self.log(f"! 防火墙切换异常: {e}")
+    
+    def show_service_status(self):
+        """显示服务状态对话框"""
+        port_status = FirewallManager.check_ports_binding()
+        rule_exists = FirewallManager.check_firewall_rule_exists()
+        is_admin = FirewallManager.is_admin()
+        
+        status_text = "=== 服务状态 ===\n\n"
+        
+        status_text += "端口绑定状态:\n"
+        for name, (status, info) in port_status.items():
+            icon = "✓" if status == '成功' else "✗"
+            status_text += f"  {icon} {name}: {status}"
+            if status == '成功':
+                status_text += f" (端口 {info})"
+            else:
+                status_text += f" ({info})"
+            status_text += "\n"
+        
+        status_text += f"\n防火墙规则: {'✓ 已存在' if rule_exists else '✗ 未找到'}\n"
+        status_text += f"管理员权限: {'✓ 是' if is_admin else '✗ 否'}\n"
+        status_text += f"\n程序路径:\n{FirewallManager.get_executable_path()}"
+        
+        # 创建对话框
+        dialog = tk.Toplevel(self.root)
+        dialog.title("服务状态")
+        dialog.geometry("500x350")
+        dialog.transient(self.root)
+        
+        text = scrolledtext.ScrolledText(dialog, wrap=tk.WORD, padx=10, pady=10)
+        text.pack(fill="both", expand=True, padx=10, pady=10)
+        text.insert('1.0', status_text)
+        text.config(state='disabled')
+        
+        btn_frame = ttk.Frame(dialog)
+        btn_frame.pack(pady=10)
+        
+        ttk.Button(btn_frame, text="添加防火墙规则", 
+                  command=lambda: [dialog.destroy(), self.add_firewall_rule_with_ui()]).pack(side="left", padx=5)
+        ttk.Button(btn_frame, text="关闭", command=dialog.destroy).pack(side="left", padx=5)
+    
+    def test_receive_function(self):
+        """测试接收功能"""
+        # 获取端口绑定状态
+        port_status = FirewallManager.check_ports_binding()
+        
+        failed = []
+        for name, (status, _) in port_status.items():
+            if status == '失败':
+                failed.append(name)
+        
+        if failed:
+            messagebox.showerror("测试失败",
+                f"以下服务端口绑定失败: {', '.join(failed)}\n\n"
+                f"无法接收文件。请检查端口是否被占用。")
+        else:
+            messagebox.showinfo("测试通过",
+                "端口绑定测试通过！\n\n"
+                "如果其他设备仍无法发送文件给您，请检查:\n"
+                "1. Windows 防火墙是否允许程序通过\n"
+                "2. 双方是否在同一网络\n"
+                "3. 其他安全软件（如360、火绒等）是否拦截了连接")
     
     def discovery_multicast_sender(self):
         """多播发送器"""
         while self.running:
             try:
+                # 每次广播前动态获取IP（防止IP变化或初始化时获取错误）
+                current_ip = self.get_local_ip()
+                
+                # 过滤无效IP，不广播127.0.0.1
+                if current_ip == "127.0.0.1" or current_ip.startswith("127."):
+                    time.sleep(BROADCAST_INTERVAL)
+                    continue
+                
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
                 
@@ -390,7 +1085,7 @@ class LocalSendApp:
                     'type': 'discover',
                     'name': self.my_name,
                     'alias': self.alias_var.get(),
-                    'ip': self.my_ip,
+                    'ip': current_ip,
                     'port': TRANSFER_PORT
                 })
                 
@@ -416,27 +1111,33 @@ class LocalSendApp:
             while self.running:
                 try:
                     data, addr = sock.recvfrom(1024)
-                    ip = addr[0]
-                    
-                    if ip == self.my_ip:
-                        continue
+                    sender_addr = addr[0]
                     
                     try:
                         msg = json.loads(data.decode())
                         if msg.get('type') == 'discover':
-                            is_new = ip not in self.devices
+                            # 使用消息中声明的IP，优先于socket地址
+                            device_ip = msg.get('ip', sender_addr)
+                            
+                            # 过滤无效IP：127.0.0.1、本地地址、本机IP
+                            if device_ip == "127.0.0.1" or device_ip.startswith("127."):
+                                continue
+                            if device_ip == self.my_ip or device_ip.startswith("0."):
+                                continue
+                            
+                            is_new = device_ip not in self.devices
                             current_time = time.time()
                             
-                            self.devices[ip] = {
+                            self.devices[device_ip] = {
                                 'name': msg.get('name', '未知'),
                                 'alias': msg.get('alias', msg.get('name', '未知')),
                                 'last_seen': current_time,
-                                'first_seen': self.devices.get(ip, {}).get('first_seen', current_time)
+                                'first_seen': self.devices.get(device_ip, {}).get('first_seen', current_time)
                             }
                             
                             # 简化日志：新设备显示发现，已有设备只刷新列表
                             if is_new:
-                                self.log(f"+ {msg.get('alias', msg.get('name'))} ({ip})")
+                                self.log(f"+ {msg.get('alias', msg.get('name'))} ({device_ip})")
                             
                             self.update_device_list()
                     except:
@@ -447,12 +1148,21 @@ class LocalSendApp:
                     pass
                     
         except Exception as e:
-            print(f"多播接收器错误: {e}")
+            # print(f"多播接收器错误: {e}")
+            pass  # 静默处理错误，避免命令行弹窗
     
     def discovery_udp_sender(self):
         """UDP广播发送器"""
         while self.running:
             try:
+                # 每次广播前动态获取IP
+                current_ip = self.get_local_ip()
+                
+                # 过滤无效IP，不广播127.0.0.1
+                if current_ip == "127.0.0.1" or current_ip.startswith("127."):
+                    time.sleep(BROADCAST_INTERVAL)
+                    continue
+                
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                 
@@ -460,7 +1170,7 @@ class LocalSendApp:
                     'type': 'discover',
                     'name': self.my_name,
                     'alias': self.alias_var.get(),
-                    'ip': self.my_ip,
+                    'ip': current_ip,
                     'port': TRANSFER_PORT
                 })
                 
@@ -482,27 +1192,33 @@ class LocalSendApp:
             while self.running:
                 try:
                     data, addr = sock.recvfrom(1024)
-                    ip = addr[0]
-                    
-                    if ip == self.my_ip:
-                        continue
+                    sender_addr = addr[0]
                     
                     try:
                         msg = json.loads(data.decode())
                         if msg.get('type') == 'discover':
-                            is_new = ip not in self.devices
+                            # 使用消息中声明的IP
+                            device_ip = msg.get('ip', sender_addr)
+                            
+                            # 过滤无效IP
+                            if device_ip == "127.0.0.1" or device_ip.startswith("127."):
+                                continue
+                            if device_ip == self.my_ip or device_ip.startswith("0."):
+                                continue
+                            
+                            is_new = device_ip not in self.devices
                             current_time = time.time()
                             
-                            self.devices[ip] = {
+                            self.devices[device_ip] = {
                                 'name': msg.get('name', '未知'),
                                 'alias': msg.get('alias', msg.get('name', '未知')),
                                 'last_seen': current_time,
-                                'first_seen': self.devices.get(ip, {}).get('first_seen', current_time)
+                                'first_seen': self.devices.get(device_ip, {}).get('first_seen', current_time)
                             }
                             
                             # 简化日志
                             if is_new:
-                                self.log(f"+ {msg.get('alias', msg.get('name'))} ({ip})")
+                                self.log(f"+ {msg.get('alias', msg.get('name'))} ({device_ip})")
                             
                             self.update_device_list()
                     except:
@@ -513,7 +1229,8 @@ class LocalSendApp:
                     pass
                     
         except Exception as e:
-            print(f"UDP接收器错误: {e}")
+            # print(f"UDP接收器错误: {e}")
+            pass  # 静默处理错误，避免命令行弹窗
     
     def manual_connect(self):
         """手动连接"""
@@ -572,12 +1289,34 @@ class LocalSendApp:
             time.sleep(3)
     
     def update_device_list(self):
-        """更新设备列表"""
+        """更新设备列表（防闪动优化版）"""
+        # 防止过于频繁的更新
+        current_time = time.time()
+        if hasattr(self, '_last_update_time') and current_time - self._last_update_time < 0.5:
+            return
+        self._last_update_time = current_time
+        
         def update():
+            # 获取当前显示的设备
+            current_items = {}
             for item in self.device_list.get_children():
-                self.device_list.delete(item)
+                values = self.device_list.item(item)['values']
+                if len(values) >= 2 and values[1] != "-":
+                    current_items[values[1]] = item  # IP作为key
             
-            for ip, info in sorted(self.devices.items()):
+            # 过滤有效设备
+            valid_devices = {}
+            for ip, info in self.devices.items():
+                # 跳过无效IP
+                if not ip or ip == "127.0.0.1" or ip.startswith("127."):
+                    continue
+                # 跳过本机IP
+                if ip == self.my_ip:
+                    continue
+                valid_devices[ip] = info
+            
+            # 更新或添加设备
+            for ip, info in sorted(valid_devices.items()):
                 name = info.get('alias', info.get('name', '未知'))
                 # 计算在线时间
                 elapsed = int(time.time() - info.get('first_seen', time.time()))
@@ -585,12 +1324,30 @@ class LocalSendApp:
                     status = f"{elapsed}s"
                 else:
                     status = f"{elapsed//60}m"
-                self.device_list.insert('', 'end', values=(name, ip, status))
+                
+                if ip in current_items:
+                    # 更新现有设备（只更新状态，避免闪烁）
+                    self.device_list.item(current_items[ip], values=(name, ip, status))
+                    del current_items[ip]
+                else:
+                    # 添加新设备
+                    self.device_list.insert('', 'end', values=(name, ip, status))
             
-            if not self.devices:
+            # 移除离线设备
+            for item in current_items.values():
+                self.device_list.delete(item)
+            
+            # 显示空状态
+            if not valid_devices and not self.device_list.get_children():
                 self.device_list.insert('', 'end', values=("未发现设备", "-", "-"))
+            elif not valid_devices:
+                # 清除"未发现设备"的提示
+                for item in self.device_list.get_children():
+                    values = self.device_list.item(item)['values']
+                    if len(values) > 0 and values[0] == "未发现设备":
+                        self.device_list.delete(item)
         
-        self.root.after(0, update)
+        self.root.after(50, update)  # 延迟50ms执行，避免过于频繁
     
     def transfer_listener(self):
         """监听传输请求"""
@@ -608,7 +1365,8 @@ class LocalSendApp:
                 except socket.timeout:
                     continue
         except Exception as e:
-            print(f"传输服务错误: {e}")
+            # print(f"传输服务错误: {e}")
+            pass  # 静默处理错误，避免命令行弹窗
     
     def handle_transfer(self, conn, addr):
         """处理传输"""
@@ -782,7 +1540,8 @@ class LocalSendApp:
                 except socket.timeout:
                     continue
         except Exception as e:
-            print(f"链接分享服务错误: {e}")
+            # print(f"链接分享服务错误: {e}")
+            pass  # 静默处理错误，避免命令行弹窗
     
     def handle_link_request(self, conn, addr):
         """处理链接分享请求"""
@@ -1043,7 +1802,7 @@ class LocalSendApp:
         if file_count > 5:
             text += f"  ... 还有 {file_count - 5} 个文件"
         
-        self.share_files_list_label.config(text=text)
+        pass  # 该函数已废弃，使用新的显示方式
     
     def _update_progress(self, progress, current_ip=None):
         """更新进度条（旧版兼容）"""
@@ -1063,7 +1822,13 @@ class LocalSendApp:
                 pass
     
     def _update_recv_progress(self, progress, device_name=None):
-        """更新接收进度条（界面内显示）"""
+        """更新接收进度条（界面内显示，防闪动优化）"""
+        # 限制更新频率
+        current_time = time.time()
+        if hasattr(self, '_last_recv_progress_update') and current_time - self._last_recv_progress_update < 0.3:
+            return
+        self._last_recv_progress_update = current_time
+        
         self.recv_progress_var.set(progress)
         self.recv_progress_label.config(text=f"{int(progress)}%")
         if device_name:
@@ -1347,10 +2112,11 @@ class LocalSendApp:
                             f.write(chunk)
                             received += len(chunk)
                             
-                            # 更新进度
-                            current_total = downloaded_size + received
-                            progress = (current_total / total_size) * 100 if total_size > 0 else 0
-                            self.root.after(0, lambda p=progress: self._update_download_progress(p))
+                            # 更新进度（减少频率，避免闪动）
+                            if received % 81920 == 0:  # 每10个chunk更新一次
+                                current_total = downloaded_size + received
+                                progress = (current_total / total_size) * 100 if total_size > 0 else 0
+                                self.root.after(0, lambda p=progress: self._update_download_progress(p))
                     
                     sock.close()
                     downloaded_count += 1
@@ -1366,7 +2132,13 @@ class LocalSendApp:
         threading.Thread(target=download, daemon=True).start()
     
     def _update_download_progress(self, progress):
-        """更新下载进度"""
+        """更新下载进度（防闪动优化）"""
+        # 限制更新频率
+        current_time = time.time()
+        if hasattr(self, '_last_progress_update') and current_time - self._last_progress_update < 0.2:
+            return
+        self._last_progress_update = current_time
+        
         self.download_progress_var.set(progress)
         self.download_progress_label.config(text=f"{int(progress)}%")
     
@@ -1506,7 +2278,11 @@ class LocalSendApp:
         tree.heading('ip', text='IP地址')
         tree.pack(fill="both", expand=True, padx=10, pady=5)
         
-        for ip, info in self.devices.items():
+        # 过滤无效IP和本机IP
+        valid_devices = [(ip, info) for ip, info in self.devices.items() 
+                        if ip and ip != "127.0.0.1" and not ip.startswith("127.") and ip != self.my_ip]
+        
+        for ip, info in valid_devices:
             name = info.get('alias', info.get('name', '未知'))
             tree.insert('', 'end', values=(name, ip))
         
@@ -1589,7 +2365,11 @@ class LocalSendApp:
         tree.heading('ip', text='IP地址')
         tree.pack(fill="x", padx=10, pady=5)
         
-        for ip, info in self.devices.items():
+        # 过滤无效IP和本机IP
+        valid_devices = [(ip, info) for ip, info in self.devices.items() 
+                        if ip and ip != "127.0.0.1" and not ip.startswith("127.") and ip != self.my_ip]
+        
+        for ip, info in valid_devices:
             name = info.get('alias', info.get('name', '未知'))
             tree.insert('', 'end', values=(name, ip))
         
